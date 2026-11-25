@@ -1,0 +1,203 @@
+local draw, image, c, space = wag.draw, wag.image, wag.container, wag.space
+local resolve = require("WagLib.resolve")
+local black, red, blue, gone, queued, crop, edge
+local step = 0
+local render = { l = -320, b = -120, w = 640, h = 240 }
+
+local function load(name)
+    return image.load_from_file(name, resolve.luminosa_dir() .. "/Project/" .. name .. ".bmp")
+end
+
+function GameInit()
+    -- Both size requests take effect at frame end; only the probe's own window changes.
+    space.set_window_size(640, 480)
+    space.set_render_size(320, 120)
+    space.set_viewport { render = render, strategy = "stretch" }
+    space.set_present_mode("letterbox")
+    space.set_present_filter("nearest")
+    black, red, blue = load("black"), load("red"), load("blue")
+    local green = load("green")
+    wag.light.load_shader(resolve.luminosa_dir() .. "/Project")
+    local pool = c.new_pool("draw-contract")
+    c.register_class(1, {})
+    local function spawn(x)
+        return c.spawn(pool, { class = 1, img = green, x = x - 8, y = 8, sx = 8, sy = 16 })
+    end
+    gone, queued = spawn(40), spawn(80)
+end
+
+function MainFrameFunc()
+    step = step + 1
+    if step == 2 then
+        local rw, rh = space.get_render_size()
+        local fw, fh = space.get_frame_size()
+        local ow, oh = space.get_output_size()
+        wag.log.info(string.format("draw-contract geometry scene=%dx%d frame=%dx%d output=%dx%d %s %s",
+            rw, rh, fw, fh, ow, oh, space.get_present_mode(), space.get_present_filter()))
+    elseif step == 4 then
+        -- The previous letterboxed output contains red above black. The target alone
+        -- would give an 8x16 image, and using the new stretch box would crop elsewhere.
+        crop = image.load_from_snapshot("upper-pair", 0, 40, 16, 32)
+        local w, h = image.size(crop)
+        wag.log.info(string.format("draw-contract crop=%dx%d %s %s", w, h,
+            space.get_present_mode(), space.get_present_filter()))
+    elseif step == 9 then
+        -- Change only the logical viewport after frame start; no second request on frame 10.
+        space.set_viewport { render={ l=-256, b=-120, w=640, h=240 }, strategy="stretch" }
+    end
+    if step == 4 or step == 5 or step == 6 then
+        -- Center (312,112): the right and top edges coincide with logical render edges.
+        -- Step 6 reads the SAME staged pixels after an intervening, uncaptured present.
+        edge = image.load_from_snapshot("corner-" .. step, 312, 112, 16, 16)
+        local w, h = image.size(edge)
+        wag.log.info(string.format("draw-contract %s=%dx%d", ({[4]="letterbox corner",
+            [5]="stretch corner", [6]="OBS stale stretch after letterbox"})[step], w, h))
+    end
+end
+
+local function tile(h, x, layer, z)
+    draw.draw_image(h, layer, z, x - 8, 8, 16, 16)
+end
+
+local function backdrop()
+    draw.draw_image(blue, -2000, 0, -320, 120, 640, 240)
+    draw.draw_image(red,  -1999, 0, -320, 120, 32, 240)
+end
+
+local function corner(upper, lower)
+    draw.draw_image(upper, 0, 0, 304, 120, 16, 8)
+    draw.draw_image(lower, 0, 0, 304, 112, 16, 8)
+end
+
+local function draw_order()
+    backdrop()
+    corner(red, black)
+    draw.draw_image(black, -1000, -1000, -304, 64, 528, 128)
+    draw.draw_image(red, 1, 0, -8, 56, 16, 16) -- The mirror of (0, 48) stays black.
+
+    wag.light.band { id = "empty", from = 1, to = 2 }
+    wag.light.band { id = "selected", from = 0, to = 0 }
+    wag.light.add { kind = "point", x = 0, y = 0, radius = 1, color = 0xFF000000,
+        intensity = 1, layer = 0, reach = "below", depth = 0 }
+
+    -- The same pending light must survive the empty band and split the selected band.
+    tile(blue, -40, 2, 0)
+    tile(red,    0, 2, 0)
+    wag.light.commit("empty")
+    tile(red,  -40, 1, 0)
+    tile(blue,   0, 1, 0)
+
+    tile(blue, 160, 2, 0)
+    tile(red,  200, 2, 0)
+    local target = draw_contract_target()
+    wag.light.commit("selected")
+    draw_contract_target("warm light returns to scene", target)
+    tile(red,  160, 1, 0)
+    tile(blue, 200, 1, 0)
+
+    -- The real Ext hook finishes -280. At -240 the probe queues Ext before Scene.
+    tile(red, -280, 100, 100)
+    draw_contract_as_ext(function() tile(red, -240, -100, -100) end)
+    tile(blue, -240, 100, 100)
+
+    tile(blue, -200, 2, -50)
+    tile(red,  -200, 1,  50)
+    tile(blue, -160, 1,  50)
+    tile(red,  -160, 2, -50)
+
+    tile(red,  -120, 1, 1)
+    tile(blue, -120, 1, 2)
+    tile(red,   -80, 1, 2)
+    tile(blue,  -80, 1, 1)
+
+    c.kill(gone)
+    draw.emit_containers()
+    c.write(queued, { x = 112, rgba = 0xFF808080 }) -- An extra draw at x=120 would be dark green.
+    c.kill(queued)
+    image.unload("green")
+    assert(image.lookup("green") == nil)
+end
+
+local function draw_crop_and_alpha()
+    backdrop()
+    corner(black, red) -- Reverse the source colors: an older staged image is not equivalent.
+    draw.draw_image(crop, 1, 0, 176, 96, 16, 32)
+    draw.draw_image(edge, 1, 0, 232, 96, 32, 32)
+    local function v(x, y)
+        return { x=x, y=y, z=0, u=0, v=0, color=0x80FF0000 }
+    end
+    draw.draw_vertices(0, 1, 0, v(-176, 96), v(-144, 96), v(-144, 64), v(-176, 64))
+end
+
+local function draw_self_only()
+    -- Same geometry twice: first allocation with matching spaces, then a warm pass
+    -- with half-width light space. A light at x=96 must not move to x=192.
+    wag.light.set_space(step == 6 and render or { l=-160, b=-120, w=320, h=240 })
+    draw.draw_image(black, -1000, 0, -320, 120, 640, 240)
+    draw.draw_image(blue, 5, 0,  80, 48, 32, 32) -- band member, centered at 96
+    draw.draw_image(blue, 6, 0,  48, 48, 32, 32) -- inside light, outside band
+    draw.draw_image(blue, 6, 0, 176, 48, 32, 32) -- wrong composite location
+    if step == 7 then draw.draw_image(edge, 1, 0, 232, 96, 32, 32) end
+    wag.light.band { id="self", from=5, to=5 }
+    wag.light.add { kind="point", x=96, y=32, radius=40, color=0xFF00FF00,
+        intensity=1, layer=5, reach="self_only", depth=0 }
+    local target = draw_contract_target()
+    wag.light.commit("self")
+    draw_contract_target(step == 6 and "cold mask returns to scene" or "warm mask returns to scene", target)
+end
+
+function MainRenderFunc()
+    if step == 2 then
+        -- Isolate first allocation from the 15 legacy samples on the next frame.
+        wag.light.band { id="cold", from=0, to=0 }
+        wag.light.add { kind="point", x=0, y=0, radius=1, color=0xFF000000,
+            intensity=1, layer=0, reach="below", depth=0 }
+        local target = draw_contract_target()
+        wag.light.commit("cold")
+        draw_contract_target("cold light returns to scene", target)
+        draw.draw_image(red, 1, 0, -16, 16, 32, 32)
+    elseif step == 3 then
+        draw_order()
+    elseif step == 4 then
+        draw_crop_and_alpha()
+    elseif step == 5 then
+        backdrop()
+        draw.draw_image(edge, 1, 0, 232, 96, 32, 32)
+    elseif step == 6 or step == 7 then
+        draw_self_only()
+    elseif step == 8 then
+        -- Unlike the logic-phase crop above, a live scene FBO must survive this call.
+        local target = draw_contract_target()
+        image.load_from_snapshot("in-render", 96, 32, 16, 16)
+        draw_contract_target("render-hook crop returns to scene", target)
+        draw.draw_image(red, 1, 0, -16, 16, 32, 32)
+    elseif step == 9 or step == 10 then
+        -- The light space from frame 7 stays fixed. An unmasked green light makes
+        -- misalignment visible as separate blue and green spots instead of black.
+        draw.draw_image(black, -1, 0, -320, 120, 704, 240)
+        tile(blue, 96, 0, 0)
+        wag.light.band { id="viewport", from=0, to=0 }
+        wag.light.add { kind="point", x=96, y=0, radius=12, color=0xFF00FF00,
+            intensity=1, layer=0, reach="below", depth=0 }
+        wag.light.commit("viewport")
+    end
+end
+
+function ExtRenderFunc()
+    if step == 3 then tile(blue, -280, -100, -100) end
+end
+
+function OnRenderEnd()
+    if step == 2 or step == 3 or step == 4 or (step >= 6 and step <= 10) then
+        draw.capture_snapshot()
+        wag.log.info("draw-contract requested snapshot " .. step)
+    end
+    if step == 3 then
+        space.set_present_mode("stretch")
+        space.set_present_filter("linear")
+    elseif step == 4 then
+        space.set_present_mode("letterbox")
+    elseif step == 6 then
+        space.set_present_mode("stretch")
+    end
+end

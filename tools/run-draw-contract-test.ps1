@@ -1,0 +1,113 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$PackageDir,
+    [Parameter(Mandatory = $true)]
+    [string]$ProbeExe
+)
+
+$ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "invoke-release-test.ps1")
+
+function New-SolidBmp([byte]$Red, [byte]$Green, [byte]$Blue) {
+    # 2x1 24-bit BMP. The two BGR triples start at byte 54.
+    $bytes = [Convert]::FromBase64String("Qk0+AAAAAAAAADYAAAAoAAAAAgAAAAEAAAABABgAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AP8AAAA=")
+    for ($offset = 54; $offset -le 57; $offset += 3) {
+        $bytes[$offset] = $Blue
+        $bytes[$offset + 1] = $Green
+        $bytes[$offset + 2] = $Red
+    }
+    return ,$bytes
+}
+
+# Diagnostic external shader: a flat instanced light, no project-specific falloff.
+# The old ordering fixture uses black (neutral additive). The green self_only
+# light is placed in light space but samples the actual geometry mask in band space.
+$lightVertex = @"
+#version 330 core
+layout(location=0) in vec2 corner;
+layout(location=1) in vec2 center;
+layout(location=2) in vec2 extent;
+layout(location=3) in vec4 color;
+layout(location=7) in float flags;
+uniform vec4 u_light_space;
+out vec2 world;
+flat out vec3 tint;
+flat out float selfOnly;
+void main() {
+    world = center + (corner - 0.5) * extent;
+    vec2 uv = (world - u_light_space.xy) / u_light_space.zw;
+    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+    tint = color.rgb;
+    selfOnly = flags;
+}
+"@
+$lightFragment = @"
+#version 330 core
+in vec2 world;
+flat in vec3 tint;
+flat in float selfOnly;
+uniform sampler2D u_band_mask;
+uniform vec4 u_band_space;
+out vec4 frag;
+void main() {
+    float coverage = 1.0;
+    if (selfOnly > 0.0) {
+        if (any(lessThanEqual(u_band_space.zw, vec2(0.0)))) discard;
+        vec2 uv = (world - u_band_space.xy) / u_band_space.zw;
+        coverage = texture(u_band_mask, uv).r;
+    }
+    frag = vec4(tint * coverage, 1.0);
+}
+"@
+$run = Invoke-ReleaseTest -PackageDir $PackageDir -ProbeExe $ProbeExe -Fixture "draw_contract.lua" -Assets @{
+    "black.bmp" = New-SolidBmp 0 0 0
+    "red.bmp" = New-SolidBmp 255 0 0
+    "blue.bmp" = New-SolidBmp 0 0 255
+    "green.bmp" = New-SolidBmp 0 255 0
+    "light.vs" = [Text.Encoding]::ASCII.GetBytes($lightVertex)
+    "light.fs" = [Text.Encoding]::ASCII.GetBytes($lightFragment)
+}
+$errors = @($run.Lines -cmatch '^\[L2\]\[[^]]+\]\[error\]')
+$failed = @($run.Lines -cmatch '^\[L\d+\]\[[^]]+\]\[draw-contract\] FAIL\b')
+$observed = @($run.Lines -cmatch '^\[L1\]\[[^]]+\]\[draw-contract\] PASS ')
+$expectedNames = @(
+    "stage blue", "stage red (Ext queued first)", "layer blue", "layer red", "z blue", "z red",
+    "empty light band blue", "empty light band red", "selected light band red", "selected light band blue",
+    "killed before collect", "collected before write, kill and unload", "moved after collect",
+    "snapshot upper marker", "snapshot lower mirror",
+    "no implicit snapshot", "cold light returns to scene", "draw after cold light", "warm light returns to scene",
+    "frame present restores blend", "lower bar", "lower scene edge", "upper scene edge", "upper bar",
+    "nearest red edge", "nearest blue edge", "letterbox corner source upper", "letterbox corner source lower",
+    "crop upper red", "crop lower black", "next frame alpha red over blue", "stretch fills former bar",
+    "linear red edge", "linear blue edge", "letterbox corner copy upper", "letterbox corner copy lower",
+    "stretch corner source upper", "stretch corner source lower", "stretch corner copy upper", "stretch corner copy lower",
+    "uncaptured live upper bar", "unrequested frame retains previous output", "cold mask returns to scene",
+    "cold self_only member", "cold self_only nonmember", "warm mask returns to scene", "different spaces member",
+    "different spaces nonmember", "no light at doubled x", "render-hook crop returns to scene",
+    "draw after render-hook crop", "present preserves disabled blend", "present preserves enabled blend",
+    "viewport request frame old position lit", "viewport request frame new position dark",
+    "viewport next frame new position lit", "viewport next frame old position dark"
+)
+$names = @($observed -creplace '^\[L1\]\[[^]]+\]\[draw-contract\] PASS (.+?) \| .+$', '$1')
+$badNames = @(foreach ($name in $expectedNames) {
+    $count = @($names -ceq $name).Count
+    if ($count -ne 1) { "'$name' appeared $count times" }
+})
+$scriptPrefix = '^\[L1\]\[[^]]+\]\[script\] draw-contract '
+$scriptLines = @($run.Lines -cmatch $scriptPrefix -creplace $scriptPrefix, '')
+$observations = @($scriptLines -cmatch '^OBS stale stretch after letterbox=[1-9]\d*x[1-9]\d*$')
+$observations += @($run.Lines -cmatch '^\[L1\]\[[^]]+\]\[draw-contract\] OBS stale corner pixel=568,(416|384) rgb=\d+,\d+,\d+ gl=0x0$')
+# Stale geometry is an observation, not an API guarantee. Do not require its current size or colors.
+$scriptExpected = @('geometry scene=320x120 frame=320x120 output=640x480 letterbox nearest',
+    'requested snapshot 2', 'requested snapshot 3', 'crop=16x32 stretch linear', 'letterbox corner=16x16',
+    'requested snapshot 4', 'stretch corner=16x32', 'requested snapshot 6', 'requested snapshot 7', 'requested snapshot 8',
+    'requested snapshot 9', 'requested snapshot 10')
+$contractLines = @($scriptLines -cnotmatch '^OBS ')
+if ($observed.Count -ne $expectedNames.Count -or $badNames.Count -gt 0 -or $failed.Count -gt 0 -or
+    ($contractLines -join "`n") -cne ($scriptExpected -join "`n") -or $errors.Count -gt 0 -or
+    $observations.Count -ne 3 -or @($observations -cmatch 'pixel=568,416 ').Count -ne 1 -or
+    @($observations -cmatch 'pixel=568,384 ').Count -ne 1) {
+    throw "Draw-contract receipts mismatch.`n$(($badNames + $errors + $failed + $scriptLines + $observed + $observations) -join "`n")"
+}
+Write-Host "PASS draw-contract $($observed.Count)/$($expectedNames.Count) (test probe, LuaWAG $($run.Version) Release libraries, exit=$($run.ExitCode))"
+($observed + $scriptLines + @($observations -cmatch 'pixel=568,')) | ForEach-Object { Write-Host "  $_" }
