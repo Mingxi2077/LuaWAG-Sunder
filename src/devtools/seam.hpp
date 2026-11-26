@@ -14,6 +14,7 @@
 //      接：12 个阶段的**边界**、present 之前的那一瞬。
 //      不接：阶段内部（例如阶段 6 的碰撞派发位置将来可能变）。
 //      理由：边界是规格（"阶段的执行顺序就是内核的规格"），内部还不是。
+//      热重载计时用独立 tag，不扩充帧阶段。
 //
 //  【WAG_SEAM_ENTER 的参数是阶段名（裸 token）】
 //      例：WAG_SEAM_ENTER(frame_begin)  ⇒  ::wag::trace::stage::frame_begin
@@ -26,6 +27,36 @@
 
 #if defined(WAG_DEVTOOLS_TRACE)
 #    include <trace.hpp> // 来自 devtools/trace_probe（include 路径由 CMake 在开启时提供）
+
+namespace wag::devtools::reload_tag {
+// Stable CSV a values. Payload and image counters are resource events.
+enum : std::uint32_t {
+    preflight_start = 3000,
+    scan_sorted = 3001,
+    read_begin = 3002,
+    read_end = 3003,
+    compile_begin = 3004,
+    compile_end = 3005,
+    preflight_end = 3006,
+    candidate_source_low = 3007,
+    candidate_source_high = 3008,
+    commit_begin = 3010,
+    old_close_begin = 3011,
+    old_close_end = 3012,
+    clear_end = 3013,
+    assemble_begin = 3014,
+    assemble_end = 3015,
+    commit_success = 3016,
+    source_decode = 3020,
+    source_upload = 3021,
+    snapshot_copy = 3022,
+    // b is a GL texture name. Count acquired image names until actual deletion;
+    // retirement/slot reuse does not release them. Render targets are excluded.
+    source_texture_create = 3023,
+    snapshot_texture_create = 3024,
+    image_texture_delete = 3025,
+};
+} // namespace wag::devtools::reload_tag
 #endif
 
 // ---- 阶段边界（trace）-------------------------------------------------------

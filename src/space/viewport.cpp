@@ -14,7 +14,6 @@
 
 #include "space/viewport.hpp"
 
-#include <algorithm>
 #include <cstring>
 
 namespace wag::space {
@@ -119,19 +118,9 @@ void viewport::recompute(const rect& window_size) noexcept {
 
     if (strategy_ == fit_strategy::letterbox && window_size.w > 0.0 && window_size.h > 0.0 &&
         render_.is_valid()) {
- // 等比缩放系数：取"装得下"的那一个（取小 ⇒ contain）。
-        const double s_fit = std::min(window_size.w / render_.w, window_size.h / render_.h);
-
-        dst.w = render_.w * s_fit;
-        dst.h = render_.h * s_fit;
- // 居中。
- //
- // 【窗口坐标 +y 向下】
- // `b` 在这个域里是“距顶”的距离。这里的“居中”是“上下边距相等”，
- // 这个条件在两种方向下都成立，所以这行代码本身不用改；
- // 但不要据此以为窗口坐标是 +y 向上。
-        dst.l = (window_size.w - dst.w) * 0.5;
-        dst.b = (window_size.h - dst.h) * 0.5;
+        // 场景顶点与光照合成都映射到实际视口；内部视口一贯从顶边取整。
+        const auto fit = fit_into(render_.w, render_.h, window_size.w, window_size.h, false);
+        dst = fit_mapping_rect(fit, fit_pixels(fit));
     }
  // stretch：dst 保持 = 整个窗口。
 

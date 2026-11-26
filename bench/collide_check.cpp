@@ -243,6 +243,16 @@ int main() {
 
         // 删中间那条（B）⇒ 最后一条（C）会被 swap 到它的位置
         s.pools.pool(0).side_table().remove(handle_index(b));
+        s.pools.kill(b);
+
+        // 模拟前一个请求回调销毁 B，后续请求继续使用本轮候选。
+        collector cached_pair;
+        s.world.check(2, 1, collect, &cached_pair);
+        check(has_only_ordered_pair(cached_pair, c, a), "销毁 B 后，缓存组对仍报告活对象 C-A");
+        collector cached_one;
+        s.world.check_one(a, 2, collect, &cached_one);
+        check(has_only_ordered_pair(cached_one, a, c), "销毁 B 后，缓存 check_one 仍报告 A-C");
+
         s.world.rebuild();
         collector after;
         s.world.check(1, 2, collect, &after);

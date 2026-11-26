@@ -37,6 +37,7 @@
 #include "error/error.hpp"
 #include "log/log.hpp"
 #include "script/hook.hpp"
+#include "script/reload_preflight.hpp"
 #include "platform/paths.hpp"
 #include "platform/utf8_path.hpp"
 
@@ -790,7 +791,8 @@ bool run_script_file(state& st, std::string_view path) {
 }
 
 bool run_script_source(state& st, std::string_view source,
-                       std::string_view chunk_name) {
+                       std::string_view chunk_name,
+                       const preflight_result& candidate) {
     if (!st.is_created()) {
         log::warn("script", "脚本状态未建立，无法执行缓存源码");
         return false;
@@ -801,13 +803,23 @@ bool run_script_source(state& st, std::string_view source,
     const std::string chunk(chunk_name);
     if (luaL_loadbuffer(L, source.data(), source.size(), chunk.c_str()) != 0) {
         capture_error(L);
+        log::record("script", log::format("缓存脚本失败的 Lua 原文", st.last_error_string()));
         log::warn("script", log::format("缓存脚本编译失败", chunk));
         lua_settop(L, top);
         return false;
     }
     wag::hand_back_scope hand_back;
-    if (lua_pcall(L, 0, 0, 0) != 0) {
+    // Pass the observed files; the bootstrap owns layer policy and ordering.
+    lua_createtable(L, static_cast<int>(candidate.sources.size()), 0);
+    int index = 1;
+    for (const auto& file : candidate.sources) {
+        lua_pushlstring(L, file.path.data(), file.path.size());
+        lua_rawseti(L, -2, index++);
+    }
+    lua_pushboolean(L, reload_root_is_case_sensitive(candidate));
+    if (lua_pcall(L, 2, 0, 0) != 0) {
         capture_error(L);
+        log::record("script", log::format("缓存脚本失败的 Lua 原文", st.last_error_string()));
         log::warn("script", log::format("缓存脚本执行失败", chunk));
         lua_settop(L, top);
         return false;
@@ -816,6 +828,7 @@ bool run_script_source(state& st, std::string_view source,
 #else
     (void)source;
     (void)chunk_name;
+    (void)candidate;
     return false;
 #endif
 }

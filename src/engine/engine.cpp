@@ -19,6 +19,7 @@
 
 #include "container/collide.hpp"
 #include "container/pool.hpp"
+#include "devtools/seam.hpp"
 #include "error/error.hpp"
 #include "input/input.hpp"
 #include "log/log.hpp"
@@ -829,7 +830,23 @@ engine::preflight_outcome engine::preflight_reload_scripts(
 
     reload_status_->begin("scripts");
 
+#if defined(WAG_DEVTOOLS_TRACE)
+    WAG_SEAM_INIT();
+#endif
+    WAG_SEAM_MARK(devtools::reload_tag::preflight_start);
     auto result = script::preflight_scripts(script(), install_root);
+    WAG_SEAM_MARK(devtools::reload_tag::preflight_end);
+#if defined(WAG_DEVTOOLS_TRACE)
+    // The candidate only appends sources before returning, so this is its payload peak.
+    std::uint64_t candidate_bytes = 0;
+    for (const auto& source : result.sources) {
+        candidate_bytes += source.source.size();
+    }
+    WAG_SEAM_EVENT(resource, devtools::reload_tag::candidate_source_low,
+                   static_cast<std::uint32_t>(candidate_bytes));
+    WAG_SEAM_EVENT(resource, devtools::reload_tag::candidate_source_high,
+                   static_cast<std::uint32_t>(candidate_bytes >> 32));
+#endif
     const bool ok = result.ok;
     const std::size_t checked = result.checked;
     const std::size_t error_count = result.errors.size();
@@ -872,7 +889,7 @@ bool engine::commit_reload_scripts() {
 
     const script::reload_source* bootstrap = nullptr;
     for (const auto& s : last_preflight_->sources) {
-        if (s.path == "WagLib/init.lua") {
+        if (s.path == last_preflight_->bootstrap_path) {
             bootstrap = &s;
             break;
         }
@@ -882,6 +899,7 @@ bool engine::commit_reload_scripts() {
         return false;
     }
 
+    WAG_SEAM_MARK(devtools::reload_tag::commit_begin);
     if (!reload_status_ || reload_status_root_ != reload_install_root_ ||
         reload_status_session_ != reload_session_) {
         reload_status_.emplace(reload_install_root_, reload_session_);
@@ -900,7 +918,15 @@ bool engine::commit_reload_scripts() {
         static_cast<std::uint8_t>(pause_sources_ &
                                   static_cast<std::uint8_t>(pause_source::user));
 
- // 先清容器，再关状态。
+  // lua_close 可能运行旧 VM 的终结器；先让它们结束，再清原生状态交给新代。
+    WAG_SEAM_MARK(devtools::reload_tag::old_close_begin);
+    script().destroy();
+    // Registry references belong to the closed VM, including requests queued by
+    // its late hooks or finalizers. Never unref them in the replacement VM.
+    collision_requests().clear();
+    WAG_SEAM_MARK(devtools::reload_tag::old_close_end);
+
+  // 清池不经过帧末回收，不派发 del。
     containers().clear_all();
     containers().reset_classes();
 
@@ -913,11 +939,13 @@ bool engine::commit_reload_scripts() {
  // RNG 与绘制粘性状态重置。
     rng().reset();
     renderer().reset_for_reload();
+    // Carry the old user request into the new bootstrap; its requests take priority.
+    pause_sources_ = saved_user_pause;
+    WAG_SEAM_MARK(devtools::reload_tag::clear_end);
 
- // 关旧状态。destroy() 负责 unref 分派器并把 Lua 引用一起释放。
-    script().destroy();
-
+    WAG_SEAM_MARK(devtools::reload_tag::assemble_begin);
     if (!initialize_script_runtime(*this)) {
+        WAG_SEAM_MARK(devtools::reload_tag::assemble_end);
         reload_status_->set_phase(reload::phase::runtime_failed,
                                   "新 Lua 状态建立失败，请重启引擎", false);
         static_cast<void>(reload_status_->write());
@@ -928,7 +956,7 @@ bool engine::commit_reload_scripts() {
     }
 
  // 新状态需要与首次启动相同的安装根与 package.path。
-    script::install_cached_modules(script(), last_preflight_->sources);
+    script::install_cached_modules(script(), *last_preflight_);
     script::publish_install_root(script(),
                                  reload_install_root_);
     script::prepend_package_path(
@@ -936,7 +964,8 @@ bool engine::commit_reload_scripts() {
 
     if (!script::run_script_source(
             script(), bootstrap->source,
-            "@Luminosa/WagLib/init.lua")) {
+            "@Luminosa/WagLib/init.lua", *last_preflight_)) {
+        WAG_SEAM_MARK(devtools::reload_tag::assemble_end);
         reload_status_->set_phase(reload::phase::runtime_failed,
                                   "新状态引导脚本执行失败，请重启引擎", false);
         static_cast<void>(reload_status_->write());
@@ -945,9 +974,9 @@ bool engine::commit_reload_scripts() {
         log::warn("reload", "提交失败：新状态引导脚本执行失败");
         return false;
     }
+    WAG_SEAM_MARK(devtools::reload_tag::assemble_end);
 
  // 恢复玩家暂停源；新状态在 on_game_init 里显式设置的值优先。
-    pause_sources_ = saved_user_pause;
     state_ = (pause_sources_ != 0) ? engine_state::paused
                                    : engine_state::normal;
 
@@ -956,6 +985,7 @@ bool engine::commit_reload_scripts() {
     reload_status_->set_phase(reload::phase::committed,
                               "已提交；运行时错误见错误面板", false);
     static_cast<void>(reload_status_->write());
+    WAG_SEAM_MARK(devtools::reload_tag::commit_success);
     log::record("reload", "reload scripts 已提交");
     return true;
 }
@@ -1094,6 +1124,10 @@ bool initialize_script_runtime(engine& eng) {
 // =============================================================================
 
 void boot_sequence(engine& eng) {
+#if defined(WAG_DEVTOOLS_TRACE)
+    // Bootstrap can load images before the first frame initializes the trace.
+    WAG_SEAM_INIT();
+#endif
 #if defined(WAG_HAVE_SDL3)
  // 步骤 -1：平台子系统初始化。它要先于窗口创建 —— 而且它初始化的是视频
  // 之外的子系统（定时器、事件），那些不属于窗口。

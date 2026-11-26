@@ -5,12 +5,12 @@
 //
 // 热重载预检：只读文件、只编译、不执行、不开第二 Lua 状态。
 //
-// v1 scope 只有 scripts。预检结果包含错误清单与源码缓存；
-// 缓存供后续提交事务使用（本轮只做预检，不接提交）。
+// scripts 预检结果供帧尾提交使用。
 // =============================================================================
 
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +41,11 @@ struct preflight_result {
     std::size_t checked = 0;
     std::vector<reload_error> errors;
     std::vector<reload_source> sources;
+    std::string bootstrap_path;
+    std::string root_key;
+    std::string physical_root_key;
+    std::set<std::string, std::less<>> case_sensitive_root_parents;
+    std::set<std::string, std::less<>> case_sensitive_dirs;
 };
 
 /// 预检 `<install_root>/Luminosa` 下的全部 .lua。
@@ -54,14 +59,15 @@ struct preflight_result {
 preflight_result preflight_scripts(state& script_state,
                                    const std::string& install_root);
 
+bool reload_root_is_case_sensitive(const preflight_result& candidate);
+
 /// 把预检缓存安装成新 Lua 状态的模块搜索器（提交用）。
 ///
-/// 在 package.loaders / package.searchers 之前插入一个 C 搜索器：
-/// · 模块名命中缓存 ⇒ 用缓存源码 luaL_loadbuffer 编译并返回；
-/// · 未命中 ⇒ 返回 nil，继续走原有 package.path。
+/// 在 Lua 文件搜索槽按 package.path 解析，受管路径只查预检字节；
+/// 不移动预载、自定义及原生模块搜索器。
 ///
 /// 必须在 initialize_script_runtime 之后、执行引导脚本之前调用。
 void install_cached_modules(state& script_state,
-                            const std::vector<reload_source>& sources);
+                            const preflight_result& candidate);
 
 } // namespace wag::script

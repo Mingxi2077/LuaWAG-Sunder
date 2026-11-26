@@ -76,8 +76,11 @@ void collision_world::check(std::uint8_t gA, std::uint8_t gB, report_fn fn,
         const item_ref& A = items_[pr.first];
         const item_ref& B = items_[pr.second];
 
-        container* ca = pools_.get(A.h);
-        container* cb = pools_.get(B.h);
+        const container* ca = pools_.try_get(A.h);
+        const container* cb = pools_.try_get(B.h);
+        if (ca == nullptr || cb == nullptr) {
+            continue;
+        }
 
         const bool direct = (ca->group == gA && cb->group == gB);
         const bool swapped = (ca->group == gB && cb->group == gA);
@@ -119,8 +122,8 @@ void collision_world::check_one(handle h, std::uint8_t gB, report_fn fn,
         if (item.h == h) {
             continue;
         }
-        container* cb = pools_.get(item.h);
-        if (cb->group != gB) {
+        const container* cb = pools_.try_get(item.h);
+        if (cb == nullptr || cb->group != gB) {
             continue;
         }
         if (!hit_overlap(*e, c->x, c->y, c->rot, item.e, cb->x, cb->y,

@@ -1,5 +1,6 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
+#include <windows.h>
 
 extern "C" {
 #include <lua.h>
@@ -40,8 +41,8 @@ SDL_Window* only_window(lua_State* L) {
 
 int queue_batch(lua_State* L) {
     const int step = static_cast<int>(luaL_checkinteger(L, 1));
-    if (step != 1 && step != 2) {
-        return luaL_error(L, "Expected input batch 1 or 2");
+    if (step < 1 || step > 3) {
+        return luaL_error(L, "Expected input batch 1, 2 or 3");
     }
     SDL_Window* const target = only_window(L);
     const SDL_WindowID window = SDL_GetWindowID(target);
@@ -112,10 +113,14 @@ int queue_batch(lua_State* L) {
         mouse(false, w * 3.0f / 4.0f, h * 7.0f / 8.0f);
         wheel(7.0f);
         wheel(11.0f);
-    } else {
+    } else if (step == 2) {
         key(SDL_SCANCODE_F21, false);
         key(SDL_SCANCODE_F22, false);
         mouse(false, 0.0f, 0.0f);
+    } else {
+        mouse(true, 160.5f, 359.5f);
+        motion(160.5f, 120.25f);
+        mouse(false, 320.5f, 0.25f);
     }
     return 0;
 }
@@ -186,6 +191,40 @@ int resize_client(lua_State* L) {
     return 0;
 }
 
+int sleep_test_client(lua_State* L) {
+    SDL_Window* const win = only_window(L);
+    const bool restore = lua_toboolean(L, 1);
+    const int w = 640; // Windows may enforce a minimum width; zero height is sufficient.
+    const int h = restore ? 480 : 0;
+    if (!SDL_IsMainThread()) return luaL_error(L, "Sleep probe must run on the SDL main thread");
+    if (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) return luaL_error(L, "Sleep probe requires a windowed client");
+    const auto hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+        SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (!hwnd) return luaL_error(L, "Sleep probe: SDL window has no HWND");
+    SetLastError(0);
+    const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+    if (!style && GetLastError()) return luaL_error(L, "GetWindowLong(style): %d", static_cast<int>(GetLastError()));
+    SetLastError(0);
+    const LONG exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    if (!exstyle && GetLastError()) return luaL_error(L, "GetWindowLong(exstyle): %d", static_cast<int>(GetLastError()));
+    RECT rect{0, 0, w, h};
+    if (!AdjustWindowRectEx(&rect, static_cast<DWORD>(style), GetMenu(hwnd) != nullptr,
+                            static_cast<DWORD>(exstyle)) ||
+        !SetWindowPos(hwnd, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
+                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+        return luaL_error(L, "Sleep probe client resize: Win32 error %d", static_cast<int>(GetLastError()));
+    }
+    SDL_PumpEvents();
+    int actual_w, actual_h;
+    if (!SDL_GetWindowSize(win, &actual_w, &actual_h)) return luaL_error(L, "Sleep probe SDL size: %s", SDL_GetError());
+    if (!GetClientRect(hwnd, &rect)) return luaL_error(L, "GetClientRect: %d", static_cast<int>(GetLastError()));
+    if (actual_w != w || actual_h != h || rect.right != w || rect.bottom != h) {
+        return luaL_error(L, "Sleep fixture blocked: requested client %dx%d, SDL=%dx%d, Win32=%dx%d; real zero client required, minimization is not sleep",
+                          w, h, actual_w, actual_h, static_cast<int>(rect.right), static_cast<int>(rect.bottom));
+    }
+    return 0;
+}
+
 } // namespace
 
 extern "C" __declspec(dllexport) int luaopen_input_batch_inject(lua_State* L) {
@@ -198,5 +237,12 @@ extern "C" __declspec(dllexport) int luaopen_display_contract_probe(lua_State* L
     lua_pushcfunction(L, geometry);
     lua_pushcfunction(L, crop_rgb);
     lua_pushcfunction(L, resize_client);
+    return 3;
+}
+
+extern "C" __declspec(dllexport) int luaopen_reload_sleep_probe(lua_State* L) {
+    lua_pushcfunction(L, geometry);
+    lua_pushcfunction(L, crop_rgb);
+    lua_pushcfunction(L, sleep_test_client);
     return 3;
 }

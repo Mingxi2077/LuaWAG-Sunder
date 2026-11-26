@@ -170,9 +170,7 @@ renderer::light_stats_snapshot renderer::take_light_stats() noexcept {
 //  【为什么要它】self_only 的光只照"本带自己的对象"；
 //    光 shader 采样一张 RGBA8 掩码，r=覆盖。
 //  【什么时候画】commit 里、sort_and_emit_draws_ 之前（之后 items 就空了）。
-//  【坐标】draw_items 的顶点是**窗口像素**；用 frame_box_ 反算到渲染盒 0..1。
-//  ⚠️ 带掩码目前仍按 render 空间生成；自定义 light space 与 render 不同时，
-//     self_only 的带掩码会与 light.fs 的采样空间不一致。0.1.1 先保留此限制。
+//  【坐标】顶点是内部画布距顶像素；归一化到场景视口后，shader 按 u_band_space 采样。
 // =============================================================================
 
 void renderer::render_band_mask_(std::int64_t from, std::int64_t to) {
@@ -260,7 +258,9 @@ void main() { frag = vec4(1.0, 0.0, 0.0, 1.0); }
                         tris.data(), gl_api::stream_draw);
     gl_api::use_program(r.prog);
     if (r.u_box >= 0) {
-        gl_api::uniform_4f(r.u_box, frame_box_[0], frame_box_[1],
+        // 顶点 y 是距顶坐标，frame_box_ 的 y 则是 GL 的距底坐标。
+        const float top = frame_pixel_[1] - (frame_box_[1] + frame_box_[3]);
+        gl_api::uniform_4f(r.u_box, frame_box_[0], top,
                            frame_box_[2], frame_box_[3]);
     }
     gl_api::draw_arrays(GL_TRIANGLES, 0, static_cast<gl_api::int_t>(tris.size() / 2));

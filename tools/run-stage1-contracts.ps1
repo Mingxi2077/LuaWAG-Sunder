@@ -19,7 +19,7 @@ $savedPath = $env:PATH
 try {
     $env:PATH = "$(Split-Path -Parent $compiler);$savedPath"
     $targets = @('LuaWAG', 'wag_deploy_runtime', 'pool_check', 'hit_check', 'collide_check', 'rng_contract',
-        'input_batch_inject', 'focus_input_inject', 'reload_window_inject', 'audio_pcm_reclaim', 'draw_contract')
+        'input_batch_inject', 'focus_input_inject', 'reload_window_inject', 'audio_pcm_reclaim', 'draw_contract', 'reload_preflight_gc')
     & "$cmake" --build $build --parallel 4 --target @targets
     if ($LASTEXITCODE -ne 0) { throw "Release build failed (exit=$LASTEXITCODE)." }
 
@@ -51,6 +51,20 @@ try {
             $dll = Join-Path $probes (($name -replace '-', '_') + '_inject.dll')
             & (Join-Path $PSScriptRoot "run-$name-test.ps1") -PackageDir $package -InjectorDll $dll
         }
+        & (Join-Path $PSScriptRoot 'run-reload-inputs-test.ps1') -PackageDir $package
+        & (Join-Path $PSScriptRoot 'run-reload-inputs-test.ps1') -PackageDir $package -ExplicitRoot
+        & (Join-Path $PSScriptRoot 'run-reload-inputs-test.ps1') -PackageDir $package -GcRejected
+        & (Join-Path $PSScriptRoot 'run-reload-inputs-test.ps1') -PackageDir $package -NativeOnly -ExplicitRoot
+        & (Join-Path $PSScriptRoot 'run-reload-bootstrap-case-test.ps1') -PackageDir $package
+        & (Join-Path $PSScriptRoot 'run-reload-path-aliases-test.ps1') -PackageDir $package
+        & (Join-Path $PSScriptRoot 'run-reload-layer-error-test.ps1') -PackageDir $package
+        & (Join-Path $PSScriptRoot 'run-layer-optional-test.ps1') -PackageDir $package
+        & (Join-Path (Split-Path -Parent $compiler) 'luajit.exe') (Join-Path $PSScriptRoot '../tests/optional_require.lua')
+        if ($LASTEXITCODE -ne 0) { throw 'Optional require semantics failed.' }
+        & (Join-Path $PSScriptRoot 'run-reload-collision-generation-test.ps1') -PackageDir $package
+        & (Join-Path $PSScriptRoot 'run-reload-init-pause-test.ps1') -PackageDir $package
+        & (Join-Path $PSScriptRoot 'run-reload-sleep-test.ps1') -PackageDir $package -InjectorDll (Join-Path $probes 'input_batch_inject.dll')
+        & (Join-Path $PSScriptRoot 'run-reload-preflight-gc-test.ps1') -PackageDir $package -ProbeExe (Join-Path $probes 'reload_preflight_gc.exe')
         & (Join-Path $PSScriptRoot 'run-display-contract-test.ps1') -PackageDir $package -InjectorDll (Join-Path $probes 'input_batch_inject.dll') -Borderless
         foreach ($probe in @('audio_pcm_reclaim', 'draw_contract')) {
             $name = $probe -replace '_', '-'

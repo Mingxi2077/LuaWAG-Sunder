@@ -557,12 +557,11 @@ void frame_pipeline::stage_frame_begin(engine& eng) {
         fs.render_size = space::rect{
             0.0, 0.0, static_cast<double>(eng.render_width()),
             static_cast<double>(eng.render_height())};
-        {
-            const space::fit_box fit = space::fit_into(
-                fs.render_size.w, fs.render_size.h, fs.geom.pixel_w,
-                fs.geom.pixel_h, eng.present_mode() == 1);
-            fs.present_box = space::rect{fit.x, fit.y, fit.w, fit.h};
-        }
+        const auto fit = space::fit_into(
+            fs.render_size.w, fs.render_size.h, fs.geom.pixel_w, fs.geom.pixel_h,
+            eng.present_mode() == 1);
+        fs.present_box = space::fit_mapping_rect(
+            fit, space::present_pixel_rect(fit, fs.geom.pixel_h));
         fs.display_scale = fs.geom.display_scale;
 
         // ---- 第 4 件的一部分：休眠判定 ----

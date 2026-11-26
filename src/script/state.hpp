@@ -349,7 +349,9 @@ void publish_install_root(state& st, std::string_view root);
 bool run_script_file(state& st, std::string_view path);
 
 /// 执行一段**已缓存**的源码（热重载提交用；chunk_name 带 `@`）。
+struct preflight_result;
 bool run_script_source(state& st, std::string_view source,
-                       std::string_view chunk_name);
+                       std::string_view chunk_name,
+                       const preflight_result& candidate);
 
 } // namespace wag::script

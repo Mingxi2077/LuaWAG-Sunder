@@ -152,13 +152,14 @@ public:
 
     /// 遍历存活容器（渲染发射用）。
     /// 【口径】只回调 state == 1 的槽；dead（待回收）与空闲都不算。
-    /// 【代价】O(池容量) 的扫描（32767）；这是第一版，之后可以换成存活链表。
+    /// 【代价】只扫描本池曾分配过的槽位前缀；触顶过的池仍可能扫满 32767 槽。
     template <typename Fn>
     void for_each_live(Fn&& fn) const {
         if (alive_ == 0) {
             return;
         }
-        for (std::uint32_t i = 0; i < pool_capacity; ++i) {
+        // 新槽按下标递增取用，回收槽先复用；首次取槽 i 时，前 i 槽必然全被占用。
+        for (std::uint32_t i = 0; i < pool_capacity && i < peak_; ++i) {
             if (meta_[i].state == 1) {
                 fn(data_[i]);
             }

@@ -1,6 +1,7 @@
 local draw, image, c, space = wag.draw, wag.image, wag.container, wag.space
 local resolve = require("WagLib.resolve")
 local black, red, blue, gone, queued, crop, edge
+local order_pool, retired
 local step = 0
 local render = { l = -320, b = -120, w = 640, h = 240 }
 
@@ -44,6 +45,13 @@ function MainFrameFunc()
     elseif step == 9 then
         -- Change only the logical viewport after frame start; no second request on frame 10.
         space.set_viewport { render={ l=-256, b=-120, w=640, h=240 }, strategy="stretch" }
+    elseif step == 10 then
+        space.set_viewport { render={l=0, b=0, w=320, h=120}, strategy="letterbox" }
+        space.set_present_filter("nearest")
+        space.set_render_size(640, 480)
+    elseif step == 11 then
+        space.set_window_size(640, 481)
+        space.set_render_size(640, 481)
     end
     if step == 4 or step == 5 or step == 6 then
         -- Center (312,112): the right and top edges coincide with logical render edges.
@@ -146,6 +154,32 @@ local function draw_self_only()
     draw_contract_target(step == 6 and "cold mask returns to scene" or "warm mask returns to scene", target)
 end
 
+local function spawn_tile(img, left, layer, z)
+    return c.spawn(order_pool, { class=1, img=img, x=left, y=68, sx=8, sy=16, layer=layer, z=z })
+end
+
+local function draw_container_order()
+    order_pool = c.new_pool("draw-order-and-reuse")
+    draw.draw_image(black, -1000, 0, 0, 120, 320, 120)
+    retired = spawn_tile(red, 160, 8, 4)
+    draw.emit_containers()
+    c.kill(retired)
+    wag.light.band { id="container-cut", from=0, to=0 }
+    wag.light.add { kind="point", x=160, y=60, radius=1, color=0xFF000000,
+        intensity=1, layer=0, reach="below", depth=0 }
+    wag.light.commit("container-cut")
+
+    -- Each overlapping pair leaves a strip of the losing tile exposed.
+    -- Allocate the winner first so FIFO would give the opposite result.
+    spawn_tile(red,  40, 2, -4)
+    spawn_tile(blue, 48, 1,  4)
+    spawn_tile(blue, 96, 1,  4)
+    spawn_tile(red, 104, 1, -4)
+    spawn_tile(blue, 168, -2, -4)
+    draw.emit_containers()
+    draw.capture_snapshot()
+end
+
 function MainRenderFunc()
     if step == 2 then
         -- Isolate first allocation from the 15 legacy samples on the next frame.
@@ -180,6 +214,33 @@ function MainRenderFunc()
         wag.light.add { kind="point", x=96, y=0, radius=12, color=0xFF00FF00,
             intensity=1, layer=0, reach="below", depth=0 }
         wag.light.commit("viewport")
+    elseif step == 11 or step == 12 then
+        local h = step == 11 and 480 or 481
+        local fw, fh = space.get_frame_size()
+        local ow, oh = space.get_output_size()
+        assert(fw == 640 and fh == h and ow == fw and oh == fh, "light edge requires 1:1 output")
+        -- Two light-map texels per world unit, exactly one per scene pixel.
+        wag.light.set_space { l=0, b=-75, w=480, h=270 }
+        draw.draw_image(black, -1, 0, 0, 120, 320, 120)
+        for i, reach in ipairs({"below", "self_only"}) do
+            local x = i == 1 and 80 or 240
+            draw.draw_image(blue, i, 0, x-10, 80.05, 20, 20)
+            wag.light.band { id=reach, from=i, to=i }
+            wag.light.add { kind="point", x=x, y=70.05, radius=i == 1 and 10 or 20,
+                color=0xFF00FF00, intensity=1, layer=i, reach=reach, depth=0 }
+            wag.light.commit(reach)
+        end
+        draw.capture_snapshot()
+    elseif step == 13 then
+        draw_container_order()
+    elseif step == 14 then
+        local fresh = spawn_tile(blue, 240, 0, 0)
+        -- Low 27 bits identify this fixture's physical pool and slot.
+        assert(fresh ~= retired and fresh % 2^27 == retired % 2^27,
+            "draw-order fixture expected the retired slot with a new generation")
+        draw.draw_image(black, -1000, 0, 0, 120, 320, 120)
+        draw.emit_containers()
+        draw.capture_snapshot()
     end
 end
 

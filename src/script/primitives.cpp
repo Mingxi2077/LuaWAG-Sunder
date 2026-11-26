@@ -3242,37 +3242,46 @@ int l_container_write(lua_State* L) {
     const lua_Integer raw = read_handle_arg(L, 1, "write 的 handle");
     luaL_checktype(L, 2, LUA_TTABLE);
 
-    wag::container::container* c =
-        require_container(eng, static_cast<handle>(raw), "write 的 handle");
+    const handle h = static_cast<handle>(raw);
+    constexpr const char* where = "write 的 handle";
+    auto* c = require_container(eng, h, where);
+    auto& pool = eng.containers().pool(handle_pool(h));
+
+    // 保留逐字段写回。取值可能调用 Lua，写入前确认槽仍属于活句柄。
+    const auto assign = [&]<typename T>(T& field, T value) {
+        if (pool.try_get(h) == nullptr) {
+            (void)require_container(eng, h, where);
+        }
+        field = value;
+    };
 
  // 【为什么逐字段读，而不是遍历表】
  // 库层每帧把 ④ 表 b 整个传进来；b 里有 img/class/hp 这些 ④ 字段。
  // 遍历就会把"img"当成"运行时改图"来报错（只禁改图，不禁 b 里存着图名）。
  // ⇒ 这里只读**可变的结构体字段**，其余键一概不碰。
     table_reader r{L, 2};
-    c->x = static_cast<float>(r.number("x", c->x));
-    c->y = static_cast<float>(r.number("y", c->y));
-    c->vx = static_cast<float>(r.number("vx", c->vx));
-    c->vy = static_cast<float>(r.number("vy", c->vy));
-    c->rot = static_cast<float>(r.number("rot", c->rot));
-    c->sx = static_cast<float>(r.number("sx", c->sx));
-    c->sy = static_cast<float>(r.number("sy", c->sy));
-    c->z = static_cast<float>(r.number("z", c->z));
-    c->rgba = static_cast<std::uint32_t>(r.integer("rgba", c->rgba, 0, 0xFFFFFFFF));
+    assign(c->x, static_cast<float>(r.number("x", c->x)));
+    assign(c->y, static_cast<float>(r.number("y", c->y)));
+    assign(c->vx, static_cast<float>(r.number("vx", c->vx)));
+    assign(c->vy, static_cast<float>(r.number("vy", c->vy)));
+    assign(c->rot, static_cast<float>(r.number("rot", c->rot)));
+    assign(c->sx, static_cast<float>(r.number("sx", c->sx)));
+    assign(c->sy, static_cast<float>(r.number("sy", c->sy)));
+    assign(c->z, static_cast<float>(r.number("z", c->z)));
+    assign(c->rgba, static_cast<std::uint32_t>(r.integer("rgba", c->rgba, 0, 0xFFFFFFFF)));
  //：越界 ⇒ L2 + 不生效（保持原值）；合法集合 [0, n)
     {
         const std::uint16_t want = static_cast<std::uint16_t>(
             r.integer("frame", c->frame, 0, 65535));
         if (container_frame_is_legal(eng, c->img, static_cast<std::uint32_t>(want))) {
-            c->frame = want;
+            assign(c->frame, want);
         }
     }
-    c->blend = static_cast<std::uint8_t>(r.integer("blend", c->blend, 0, 7));
-    c->vcolor = static_cast<std::uint8_t>(r.integer("vcolor", c->vcolor, 0, 3));
-    c->tex_alpha = static_cast<std::uint8_t>(
-        r.integer("tex_alpha", c->tex_alpha, 0, 1));
-    c->motion = static_cast<std::uint8_t>(r.integer("motion", c->motion, 0, 255));
-    c->visible = r.boolean("visible", c->visible != 0) ? 1 : 0;
+    assign(c->blend, static_cast<std::uint8_t>(r.integer("blend", c->blend, 0, 7)));
+    assign(c->vcolor, static_cast<std::uint8_t>(r.integer("vcolor", c->vcolor, 0, 3)));
+    assign(c->tex_alpha, static_cast<std::uint8_t>(r.integer("tex_alpha", c->tex_alpha, 0, 1)));
+    assign(c->motion, static_cast<std::uint8_t>(r.integer("motion", c->motion, 0, 255)));
+    assign(c->visible, static_cast<std::uint8_t>(r.boolean("visible", c->visible != 0)));
     return 0;
 }
 
@@ -3526,6 +3535,7 @@ int l_container_set_hit(lua_State* L) {
     }
 
     const hit_entry e = parse_hit(L, 2);
+    (void)require_container(eng, h, "set_hit 的 handle");
     container_pool& pool = eng.containers().pool(handle_pool(h));
     const std::uint32_t index = handle_index(h);
     if (pool.side_table().find(index) != nullptr) {
@@ -3552,7 +3562,7 @@ int l_container_replace(lua_State* L) {
 
  // 旧容器必须有效（无效 ⇒ 交界处报 boundary，）
  // 【B 类 · 死句柄】原本 get ⇒ fail_internal ⇒ 终止
-    wag::container::container* old_c =
+    const wag::container::container* old_c =
         require_container(eng, old_h, "replace 的 old_handle");
 
  // 不可变字段：拒绝并**不改任何东西**（L2，可继续）
@@ -3620,6 +3630,9 @@ int l_container_replace(lua_State* L) {
         has_hit = true;
     }
     lua_pop(L, 1);
+
+    // 读参数可能触发 Lua 元方法，期间旧对象可能已被销毁或替换。
+    (void)require_container(eng, old_h, "replace 的 old_handle");
 
     if (c.collides == 0 && has_hit) {
         wag::fail_script("replace：collides=false 的容器不能给 hit");

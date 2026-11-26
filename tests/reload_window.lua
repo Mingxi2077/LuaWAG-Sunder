@@ -17,16 +17,19 @@ if not wag and arg and arg[1] == "--check-log" then
         if case == "display-commit" then add("new first ext inherited display", "new display applied; old BGM in mixer") end
     else
         assert(case == "replace" or case == "reject" or case == "scope" or case == "scope-first", case)
+        if case == "replace" or case == "reject" then add("old pool alive") end
         if case == "scope-first" then add("queued unsupported", scope, "status absent") end
         add("staged A", "preflight 0", "pulse 1", "queued B")
         add(case == "replace" and "preflight 0" or case == "reject" and "preflight 1" or scope)
         add("pulse 2", "changed disk", "ext old 1")
-        if case == "reject" then add("ext old 2") else
+        if case == "reject" then add("ext old 2", "reject kept old pool") else
             local gen = case == "replace" and "B" or "A"
+            if case == "replace" then add("new pool clean; spawn alive") end
             add("init " .. gen, "committed", "ext " .. gen .. " 1", "ext " .. gen .. " 2")
         end
     end
     add("closing")
+    if case == "reject" then add("old exit") end
     if case:match("^display%-") then add("new exit " .. case) end
     add("exit called", "Lua closed", "engine closed")
 
@@ -210,12 +213,38 @@ local is_scope = scenario == "scope" or scenario == "scope-first"
 local open_inject = assert(package.loadlib(project .. "reload_window_inject.dll",
     "luaopen_reload_window_inject"))
 local arm, pulse = open_inject()
+local container = wag.container
+local old_handle
+
+if scenario == "replace" or scenario == "reject" then
+    function GameInit()
+        local objects = require("Lumi.Basic.object")
+        objects.register(1, {del = function() say("old del") end})
+        old_handle = objects.new(1, {visible = false}).handle
+        assert(container.alive(old_handle) and container.count_live_all() == 1)
+        say("old pool alive")
+    end
+
+    function GameExit()
+        say("old exit")
+    end
+end
 
 local function candidate(generation)
     return ([=[
 local generation = %q
+local check_pool = %s
 local frames = 0
 function GameInit()
+    if check_pool then
+        local container = wag.container
+        assert(container.count_live_all() == 0 and container.count_occupied_all() == 0)
+        local objects = require("Lumi.Basic.object")
+        objects.register(1, {})
+        local handle = objects.new(1, {visible = false}).handle
+        assert(container.alive(handle) and container.count_live_all() == 1)
+        wag.log.info("reload-window new pool clean; spawn alive")
+    end
     wag.log.info("reload-window init " .. generation)
 end
 function ExtFrameFunc()
@@ -223,7 +252,7 @@ function ExtFrameFunc()
     wag.log.info("reload-window ext " .. generation .. " " .. frames)
     if frames == 2 then wag.engine.exit() end
 end
-]=]):format(generation)
+]=]):format(generation, tostring(scenario == "replace"))
 end
 
 local rounds, processed, normal = 0, 0, 0
@@ -272,7 +301,13 @@ function ExtFrameFunc(info)
         elseif step == 0 and processed == 2 and info.dragging == false then
             normal = normal + 1
             say("ext old " .. normal)
-            if normal == 2 then wag.engine.exit() end
+            if normal == 2 then
+                if scenario == "reject" then
+                    assert(container.alive(old_handle) and container.count_live_all() == 1)
+                    say("reject kept old pool")
+                end
+                wag.engine.exit()
+            end
         else
             wag.engine.exit()
             error(string.format("Unexpected reload fixture step: pulse=%d, processed=%d, dragging=%s",

@@ -18,14 +18,14 @@
 #pragma once
 
 #include "space/rect.hpp"
+#include <cmath>
 
 namespace wag::space {
 
 // -----------------------------------------------------------------------------
 //  fit_box —— 把源矩形按 letterbox / stretch 放进目标矩形
 //
-//  【唯一来源】呈现层（renderer present）与输入反算（output → target）共用
-//  本函数；不允许各写一份缩放算术。
+//  连续几何保留原比例，像素矩形由同一份几何取整得到。
 // -----------------------------------------------------------------------------
 struct fit_box {
     double x = 0.0;
@@ -50,6 +50,22 @@ struct fit_box {
     const double w = src_w * s;
     const double h = src_h * s;
     return fit_box{(dst_w - w) * 0.5, (dst_h - h) * 0.5, w, h};
+}
+
+[[nodiscard]] inline rect fit_pixels(const fit_box& fit) noexcept {
+    return {std::round(fit.x), std::round(fit.y), std::round(fit.w), std::round(fit.h)};
+}
+
+// 合成沿用 GL 的距底取整，再翻成距顶坐标。
+[[nodiscard]] inline rect present_pixel_rect(const fit_box& fit, double output_h) noexcept {
+    rect box = fit_pixels(fit);
+    box.b = output_h - (box.b + box.h);
+    return box;
+}
+
+// 亚像素内容可能没有任何栅格像素，仍用连续几何维持原本可逆的逻辑映射。
+[[nodiscard]] inline rect fit_mapping_rect(const fit_box& fit, const rect& pixels) noexcept {
+    return pixels.is_valid() ? pixels : rect{fit.x, fit.y, fit.w, fit.h};
 }
 
 // -----------------------------------------------------------------------------

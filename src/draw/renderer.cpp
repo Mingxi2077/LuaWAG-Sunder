@@ -26,6 +26,7 @@
 
 #include "draw/renderer.hpp"
 
+#include "devtools/seam.hpp"
 #include "draw/gl_api.hpp"
 #include "error/error.hpp"
 #include "log/log.hpp"
@@ -901,17 +902,12 @@ void renderer::present_frame() {
 
     const GLboolean blend_was = glIsEnabled(GL_BLEND);
 
-    const space::fit_box fit = space::fit_into(
-        static_cast<double>(scene_target_.w),
-        static_cast<double>(scene_target_.h),
-        static_cast<double>(output_w_),
-        static_cast<double>(output_h_),
+    const auto fit = space::fit_into(
+        scene_target_.w, scene_target_.h, output_w_, output_h_,
         present_mode_ == present_mode::stretch);
-    const int dx = static_cast<int>(fit.x + 0.5);
-    const int dy = static_cast<int>(fit.y + 0.5);
-    const int dw = static_cast<int>(fit.w + 0.5);
-    const int dh = static_cast<int>(fit.h + 0.5);
-    present_box_ = space::rect{fit.x, fit.y, fit.w, fit.h};
+    const auto pixels = space::present_pixel_rect(fit, output_h_);
+    const auto box = space::framebuffer_box_for(pixels, output_w_, output_h_);
+    present_box_ = space::fit_mapping_rect(fit, pixels);
 
     gl_api::bind_framebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
@@ -921,7 +917,7 @@ void renderer::present_frame() {
                  kMailboxColor[3]);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    glViewport(dx, dy, dw, dh);
+    glViewport(box.x, box.y, box.w, box.h);
     gl_api::use_program(present_prog_);
     gl_api::active_texture(0x84C0);
     const GLenum filter = (present_filter_ == present_filter::nearest)
@@ -2540,6 +2536,7 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
         e.sentence = "图片解码失败（引擎必需件缺失？）";
         fail_boundary(e);
     }
+    WAG_SEAM_EVENT(resource, devtools::reload_tag::source_decode, 1);
 
  // ---- ③ 统一成 RGBA8（内存序 R,G,B,A —— 正是 GL_RGBA/GL_UNSIGNED_BYTE）----
     SDL_Surface* rgba = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32);
@@ -2612,6 +2609,7 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
         e.sentence = "图片纹理创建失败（显卡/驱动无法分配纹理）";
         fail_boundary(e);
     }
+    WAG_SEAM_EVENT(resource, devtools::reload_tag::source_texture_create, tex);
     gl_api::bind_texture(GL_TEXTURE_2D, tex);
  // 【过滤 = nearest】全局默认是最近邻（像素风/锐利）；照片那种才用 linear。
  // 【MIN_FILTER 必须显式设】否则默认 NEAREST_MIPMAP_LINEAR + 没有 mipmap
@@ -2641,6 +2639,7 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
     const gl_api::enum_t upload_err = gl_api::get_error();
     if (upload_err != gl_api::no_error) {
         gl_api::delete_textures(1, &tex);
+        WAG_SEAM_EVENT(resource, devtools::reload_tag::image_texture_delete, tex);
         SDL_DestroySurface(rgba);
         char got_buf[64];
         std::snprintf(got_buf, sizeof(got_buf), "GL error 0x%X",
@@ -2653,6 +2652,7 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
         e.sentence = "图片纹理上传失败（常见原因是显存不足；见 GL 错误码）";
         fail_boundary(e);
     }
+    WAG_SEAM_EVENT(resource, devtools::reload_tag::source_upload, 1);
 
     SDL_DestroySurface(rgba);
 
@@ -2840,6 +2840,7 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
         e.sentence = "快照图片纹理创建失败（显卡/驱动无法分配纹理）";
         fail_boundary(e);
     }
+    WAG_SEAM_EVENT(resource, devtools::reload_tag::snapshot_texture_create, s.tex);
     gl_api::bind_texture(GL_TEXTURE_2D, s.tex);
     gl_api::tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA, px_w, px_h, 0, GL_RGBA,
                          GL_UNSIGNED_BYTE, nullptr);
@@ -2881,6 +2882,7 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
     gl_api::blit_framebuffer(x0, static_cast<int>(src_y0), x0 + px_w,
                              static_cast<int>(src_y1), 0, px_h, px_w, 0,
                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    WAG_SEAM_EVENT(resource, devtools::reload_tag::snapshot_copy, 1);
     gl_api::bind_framebuffer(gl_api::read_framebuffer, previous_read);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, previous_draw);
     if (scissor_enabled) glEnable(GL_SCISSOR_TEST);
@@ -2989,6 +2991,7 @@ void renderer::flush_pending_destroy_tex_() {
     const std::size_t n = pending_destroy_tex_.size();
     for (gl_api::uint_t tex : pending_destroy_tex_) {
         gl_api::delete_textures(1, &tex);
+        WAG_SEAM_EVENT(resource, devtools::reload_tag::image_texture_delete, tex);
     }
     pending_destroy_tex_.clear();
  // 【为什么打日志】"卸载在帧末生效"这条纪律若被谁改回"立刻删"，
@@ -3345,7 +3348,7 @@ void renderer::draw_container_quad(std::uint64_t image, std::uint32_t frame,
         static_cast<std::uint32_t>(frame_vertices_.size());
     frame_vertices_.insert(frame_vertices_.end(), quad, quad + 4);
 
-    draw_item item;
+    auto& item = draw_items_.emplace_back();
     item.stage = collect_stage_;
     item.source = 0; // 容器（脚本绘制是 1）
     item.topology = 0;
@@ -3364,7 +3367,6 @@ void renderer::draw_container_quad(std::uint64_t image, std::uint32_t frame,
  // 容器发射走内建变体：不接受 shader 状态。
     item.shader_program = 0;
     item.sequence = ++creation_counter_;
-    draw_items_.push_back(item);
     ++stat_primitives_;
 #endif
 }

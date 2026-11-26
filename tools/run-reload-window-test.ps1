@@ -65,16 +65,19 @@ function Get-ExpectedReloadTrace([string]$Scenario) {
         } else { $commit }
         if ($Scenario -ceq 'display-commit') { "$s new first ext inherited display"; "$s new display applied; old BGM in mixer" }
     } else {
+        if ($Scenario -cin @('replace', 'reject')) { "$s old pool alive" }
         if ($Scenario -ceq 'scope-first') { "$s queued unsupported"; $scope; "$s status absent" }
         "$s staged A"; $ok; "$s pulse 1"; "$s queued B"
         switch ($Scenario) { 'replace' { $ok }; 'reject' { 'preflight 失败 1' }; default { $scope } }
         "$s pulse 2"; "$s changed disk"; "$s ext old 1"
-        if ($Scenario -ceq 'reject') { "$s ext old 2" } else {
+        if ($Scenario -ceq 'reject') { "$s ext old 2"; "$s reject kept old pool" } else {
             $gen = if ($Scenario -ceq 'replace') { 'B' } else { 'A' }
+            if ($Scenario -ceq 'replace') { "$s new pool clean; spawn alive" }
             "$s init $gen"; $commit; "$s ext $gen 1"; "$s ext $gen 2"
         }
     }
     '[L1][engine] 关闭序列开始'
+    if ($Scenario -ceq 'reject') { "$s old exit" }
     if ($Scenario -clike 'display-*') { "$s new exit $Scenario" }
     '[L1][engine] 关闭序列：on_game_exit 已调用'; '[L1][engine] 关闭序列：Lua 状态已关闭'; '[L1][engine] 引擎关闭'
 }

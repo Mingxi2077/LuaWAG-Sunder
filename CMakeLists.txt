@@ -91,7 +91,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 #   版本文件是"声明"，后者可以被改，前者不能自相矛盾。
 #   版本号由 `project(VERSION)` 拼出来 ⇒ 仍然是单源，不会手误。
 #
-# 【升级约定】只覆盖 exe/dll 即可；跨框架版本时连 Luminosa 下的框架层一起换，
+# 【升级约定】同步更新该发布的 exe/dll 与 Luminosa 下的框架脚本；同版本也不可混装，
 #   但 **Luminosa/Project 永远保留**（那是作者的工程）。
 #
 # 【为什么 Tools 与框架并行、而不在 Luminosa 里】

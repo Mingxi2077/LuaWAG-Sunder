@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'invoke-release-test.ps1')
 $dll = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $InjectorDll).ProviderPath)
+$timingPattern = '^\[L2\]\[[^]]+\]\[draw\] 快照图片加载耗时偏高（L2）（(?:display-pixel|edge|thin-edge) \| [0-9]+\.[0-9]+ ms）$'
 $expected = @{
     windowed = @(
         'choose=true; primitives=0 results; new viewport, old applied'
@@ -29,7 +30,7 @@ foreach ($case in $cases) {
         'input_batch_inject.dll' = $dll
         'display-case.txt' = [Text.Encoding]::ASCII.GetBytes($case)
     }
-    $errors = @($run.Lines -cmatch '^\[L2\]\[[^]]+\]\[error\]')
+    $errors = @($run.Lines | Where-Object { $_ -cmatch '^\[L[234]\]' -and $_ -cnotmatch $timingPattern })
     $receipts = @(foreach ($line in $run.Lines) {
         if ($line -cmatch '^\[L1\]\[[^]]+\]\[script\] display-contract (.+)$') { $Matches[1] }
     })
@@ -38,6 +39,20 @@ foreach ($case in $cases) {
         throw "Display-contract $case (LuaWAG $($run.Version)).`nExpected:`n$($expected[$case] -join "`n")`nObserved:`n$($receipts -join "`n")`n$($errors -join "`n")`n$tail"
     }
     Write-Host "PASS display-contract $case (LuaWAG $($run.Version), exit=$($run.ExitCode))"
+    $run.Lines -cmatch $timingPattern | ForEach-Object { Write-Host "  Timing observation (no latency assertion): $_" }
     $run.Lines -cmatch '^\[L1\]\[[^]]+\]\[script\] display-geometry ' | ForEach-Object { Write-Host "  $_" }
     $receipts | ForEach-Object { Write-Host "  $_" }
 }
+
+$run = Invoke-ReleaseTest -PackageDir $PackageDir -Fixture 'odd_present.lua' -Assets @{
+    'input_batch_inject.dll' = $dll
+}
+$expected = @('640x481 letterbox', '645x241 letterbox', '645x241 stretch',
+    'subpixel scene and output (both axes)')
+$observed = @($run.Lines -cmatch '\[script\] odd-present PASS ' -creplace '^.* odd-present PASS ', '')
+$errors = @($run.Lines | Where-Object { $_ -cmatch '^\[L[234]\]' -and $_ -cnotmatch $timingPattern })
+if ($errors.Count -or ($observed -join ',') -cne ($expected -join ',')) {
+    throw "Odd output regression: $($observed -join ', ') $($errors -join [Environment]::NewLine)"
+}
+Write-Host "PASS odd-present ($($observed -join ', '))"
+$run.Lines -cmatch $timingPattern | ForEach-Object { Write-Host "  Timing observation (no latency assertion): $_" }

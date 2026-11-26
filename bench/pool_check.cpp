@@ -10,7 +10,8 @@
 //    ④ 回收后代号 +1：旧句柄失效，新句柄可用
 //    ⑤ 80% 预警：进入区间记一次，回落再升上来再记一次（R22）
 //    ⑥ 多池：池 id 单调、句柄按池路由
-//    ⑦ 原生池满／旧句柄错误由 check_pool 单独启动进程，核对诊断与退出结果
+//    ⑦ 活槽遍历：稀疏池、触顶后的槽位空洞、kill 与回收复用
+//    ⑧ 原生池满／旧句柄错误由 check_pool 单独启动进程，核对诊断与退出结果
 //
 //  【怎么跑】
 //    cmake -S . -B build/pool-check -DWAG_NO_EXTERNAL_DEPS=ON -DWAG_DEPLOY_RUNTIME=OFF
@@ -168,6 +169,7 @@ int main(int argc, char** argv) {
     for (std::uint32_t i = 0; i < drop; ++i) {
         handle h = invalid_handle;
         (void)set.allocate(pid, h);
+        hs[handle_index(h)] = h;
     }
     check(pool.warn_entries() == 2, "重新升到 80% 后再记一次");
 
@@ -179,7 +181,6 @@ int main(int argc, char** argv) {
     check(set.allocate(pid2, h2) != nullptr, "第二个池可以独立分配");
     check(handle_pool(h2) == 1, "句柄里带的是第二个池的 id");
     check(set.get(h2) != nullptr, "按句柄路由到正确的池");
-    // 注意：hs[1..6554] 在 80% 测试里已经被 kill+回收，这里必须挑一个**没被回收**的
     check(set.get(hs[7000]) != nullptr, "第一个池里未被回收的句柄仍然可用");
 
     // 第二个池的代号递增
@@ -195,6 +196,64 @@ int main(int argc, char** argv) {
         }
     }
     check(handle_gen(h2) == 4, "第二个池回收三次后代号为 4");
+
+    // ---- ⑦ 活槽遍历 ----
+    const auto live_slots = [](const container_pool& p) {
+        std::vector<const container*> live;
+        p.for_each_live([&](const container& c) { live.push_back(&c); });
+        return live;
+    };
+
+    const container_pool& sparse = set.pool(pid2);
+    check(live_slots(sparse) == std::vector{&sparse.at(0)},
+          "稀疏池只遍历已分配的活槽");
+
+    std::vector<handle> sparse_handles{h2};
+    for (std::uint32_t i = 1; i <= 15; ++i) {
+        handle h = invalid_handle;
+        (void)set.allocate(pid2, h);
+        sparse_handles.push_back(h);
+    }
+    for (std::uint32_t i = 1; i < 14; ++i) {
+        set.kill(sparse_handles[i]);
+    }
+    const auto sparse_remaining = std::vector{&sparse.at(0), &sparse.at(14), &sparse.at(15)};
+    check(live_slots(sparse) == sparse_remaining, "稀疏池跳过 dead 槽并保留内部活槽");
+    set.recycle_dead();
+    check(sparse.alive_count() == 3 && sparse.peak_alive() == 16,
+          "当前占用为 3，历史峰值仍为 16");
+    check(live_slots(sparse) == sparse_remaining, "稀疏池回收后跨过空洞，访问顺序不变");
+
+    handle sparse_reused = invalid_handle;
+    (void)set.allocate(pid2, sparse_reused);
+    check(handle_index(sparse_reused) == 13 &&
+              handle_gen(sparse_reused) == handle_gen(sparse_handles[13]) + 1 &&
+              set.try_get(sparse_handles[13]) == nullptr,
+          "稀疏池先复用内部空槽，旧句柄保持失效");
+    check(live_slots(sparse) ==
+              std::vector{&sparse.at(0), &sparse.at(13), &sparse.at(14), &sparse.at(15)},
+          "稀疏池复用槽按下标插回访问序列");
+
+    for (const handle h : {h2, sparse_reused, sparse_handles[14], sparse_handles[15]}) {
+        set.kill(h);
+    }
+    check(live_slots(sparse).empty(), "全部标死的稀疏池不访问任何槽");
+    set.recycle_dead();
+    check(live_slots(sparse).empty(), "历史前缀非零的空池不访问任何槽");
+
+    for (std::uint32_t i = 1; i < pool_capacity - 1; ++i) {
+        set.kill(hs[i]);
+    }
+    const auto remaining = std::vector{&pool.at(0), &pool.at(pool_capacity - 1)};
+    check(live_slots(pool) == remaining, "kill 后立即跳过 dead 槽");
+    set.recycle_dead();
+    check(live_slots(pool) == remaining, "曾满池回收后跨过空洞，仍遍历最高活槽");
+
+    handle reused = invalid_handle;
+    (void)set.allocate(pid, reused);
+    check(live_slots(pool) ==
+              std::vector{&pool.at(0), &pool.at(pool_capacity - 2), &pool.at(pool_capacity - 1)},
+          "回收复用的槽按下标顺序重新进入遍历");
 
     // ---- 日志里应当恰好有两条 80% 预警 ----
     wag::log::shutdown();

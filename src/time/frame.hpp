@@ -176,7 +176,7 @@ struct frame_state {
     /// 本帧内部渲染目标尺寸（像素；由引擎 render_size 请求决定）。
     space::rect render_size{};
 
-    /// 内部渲染目标在输出上的呈现矩形（窗口像素；letterbox/stretch）。
+    /// 输入反算使用的呈现矩形。输出内容不足一个像素时沿用连续几何。
     space::rect present_box{};
 
  /// 本帧的几何：**三个量一次读**（窗口尺寸 / 绘制表面像素 / 显示比例）。

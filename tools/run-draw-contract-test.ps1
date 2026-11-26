@@ -86,7 +86,12 @@ $expectedNames = @(
     "different spaces nonmember", "no light at doubled x", "render-hook crop returns to scene",
     "draw after render-hook crop", "present preserves disabled blend", "present preserves enabled blend",
     "viewport request frame old position lit", "viewport request frame new position dark",
-    "viewport next frame new position lit", "viewport next frame old position dark"
+    "viewport next frame new position lit", "viewport next frame old position dark",
+    "even light edge", "even below light edge", "even mask edge", "even below mask edge",
+    "odd light edge", "odd below light edge", "odd mask edge", "odd below mask edge",
+    "container higher layer wins", "container lower layer strip", "container higher z wins", "container lower z strip",
+    "container before cut strip", "container after cut wins", "container after cut strip", "reuse destination initially empty",
+    "retired slot old position clear", "reused slot next frame visible"
 )
 $names = @($observed -creplace '^\[L1\]\[[^]]+\]\[draw-contract\] PASS (.+?) \| .+$', '$1')
 $badNames = @(foreach ($name in $expectedNames) {

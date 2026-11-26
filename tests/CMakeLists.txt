@@ -29,3 +29,8 @@ get_target_property(draw_contract_engine_libs LuaWAG LINK_LIBRARIES)
 target_link_libraries(draw_contract PRIVATE ${draw_contract_engine_libs} wag_sdl3 opengl32)
 set_target_properties(draw_contract PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+add_executable(reload_preflight_gc reload_preflight_gc.cpp)
+target_link_libraries(reload_preflight_gc PRIVATE ${draw_contract_engine_libs} wag_luajit)
+set_target_properties(reload_preflight_gc PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")

@@ -41,6 +41,12 @@ add_subdirectory(container)
 # 详见 src/devtools/CMakeLists.txt 的模块头注释。
 add_subdirectory(devtools)
 
+if(WAG_DEVTOOLS_TRACE)
+    target_link_libraries(wag_engine PRIVATE wag_devtools)
+    target_link_libraries(wag_script PRIVATE wag_devtools)
+    target_link_libraries(wag_draw PRIVATE wag_devtools)
+endif()
+
 # 【游戏开发期的诊断导出】与上面那条是**两个受众、两个目录**：
 #   devtools 是"引擎作者的验证工具"，diagnostics 是"游戏作者的观测出口"。
 #   两者的输出**契约权重不同**：devtools 的不是契约，diagnostics 的是。

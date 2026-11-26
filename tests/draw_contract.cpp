@@ -90,13 +90,13 @@ void read_pixels(std::initializer_list<sample> samples) {
     }
 }
 
-void snapshot(wag::draw::renderer& r, std::initializer_list<sample> samples) {
+void snapshot(wag::draw::renderer& r, std::initializer_list<sample> samples, int output_height = height) {
     if (!r.has_staged_snapshot()) {
         receipt(samples.begin()->name, false, "snapshot missing");
         return;
     }
     poison_back_buffer();
-    r.redraw_last_frame(width, height);
+    r.redraw_last_frame(width, output_height);
     read_pixels(samples);
 }
 
@@ -200,6 +200,24 @@ void run_contract(wag::engine& engine) {
     pipeline.run_one_frame(engine);
     snapshot(r, {{"viewport next frame new position lit", 352, 240, cyan},
                  {"viewport next frame old position dark", 416, 240, black}});
+
+    pipeline.run_one_frame(engine);
+    snapshot(r, {{"even light edge", 160, 240, cyan}, {"even below light edge", 160, 239, black},
+                 {"even mask edge", 480, 240, cyan}, {"even below mask edge", 480, 239, black}});
+    pipeline.run_one_frame(engine);
+    snapshot(r, {{"odd light edge", 160, 240, cyan}, {"odd below light edge", 160, 239, black},
+                 {"odd mask edge", 480, 240, cyan}, {"odd below mask edge", 480, 239, black}}, 481);
+
+    // At 640x481 the 320x120 logical box spans the full width. Row 240 cuts
+    // through the middle of the tiles. Sample both the overlaps and the exposed strips.
+    pipeline.run_one_frame(engine);
+    snapshot(r, {{"container higher layer wins", 104, 240, red}, {"container lower layer strip", 120, 240, blue},
+                 {"container higher z wins", 216, 240, blue}, {"container lower z strip", 232, 240, red},
+                 {"container before cut strip", 328, 240, red}, {"container after cut wins", 344, 240, blue},
+                 {"container after cut strip", 360, 240, blue}, {"reuse destination initially empty", 496, 240, black}}, 481);
+    pipeline.run_one_frame(engine);
+    snapshot(r, {{"retired slot old position clear", 328, 240, black},
+                 {"reused slot next frame visible", 496, 240, blue}}, 481);
 }
 } // namespace
 

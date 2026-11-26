@@ -60,6 +60,7 @@ void run_collisions(engine& eng) {
     st.items = world.item_count();
     st.requests = reqs.size();
 
+    // 每个请求先收完结果再回调。回调可以销毁对象，其他请求会跳过已失效的候选。
     auto& sc = eng.script();
     for (auto& r : reqs) {
         std::vector<container::handle> hits;

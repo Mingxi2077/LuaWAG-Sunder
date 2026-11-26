@@ -69,12 +69,12 @@ Lumi/Basic/       官方基础库
 ```
 
 `Theme` 只是你给旧卡带起的暂存名。  
-引擎完全无视 `Luminosa/Theme`，也完全无视 `Luminosa/Theme2`、`Luminosa/OldProject` 之类——除了 `Project`，`Luminosa/` 下的目录名都不参与装载。  
+`Theme`、`Theme2`、`OldProject` 不参与默认层自动装载；但它们仍在 `Luminosa` 宽预检范围内，Lua 语法错误会拒绝重载，工程也可显式 `require` 其中模块。若不希望旧卡带参与预检，将它移到 `Luminosa` 之外。
 `Theme` 与 `Projects/` 也不冲突：前者在 `Luminosa/` 里当暂存槽，后者在仓库根目录当卡带架。
 
 **为什么必须关引擎？**  
 因为卡槽根目录是在启动装载时确定的，脚本模块也已经进入 `require` 缓存。  
-热重载只会重载已经装载的脚本，不会重新选择 `Project` 根目录，也不会清空“旧卡带”的模块缓存。  
+`reload scripts` 捕获所选安装根的 `Luminosa` Lua 输入，成功提交会关闭旧 VM、清池并建立新 VM，Lua 模块缓存随代重建。它不切换安装根，也不提供卡带资源、窗口、音频及项目状态的完整迁移协议。
 运行中改名还可能让后续资源路径指向另一个目录，或在 Windows 上被文件占用拒绝。  
 换卡带不是热重载能覆盖的操作，所以按“关引擎 → 换目录 → 再启动”处理。
 
