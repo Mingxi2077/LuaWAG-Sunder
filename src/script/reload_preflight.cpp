@@ -168,11 +168,10 @@ bool is_exact(lua_State* L, int modes, const std::string& parent) {
     return exact;
 }
 
-std::optional<fs::path> managed_path(lua_State* L, const char* filename) {
+std::optional<fs::path> managed_path(lua_State* L, const fs::path& requested) {
     const std::string_view base = lua_tostring(L, lua_upvalueindex(3));
     const std::string_view physical_base = lua_tostring(L, lua_upvalueindex(4));
     std::error_code ec;
-    const auto requested = wag::paths::path_from_utf8(filename);
 #ifdef _WIN32
     const auto raw = requested.native();
     const bool extended = raw.size() >= 4 && raw[0] == L'\\' && raw[1] == L'\\' &&
@@ -218,8 +217,69 @@ std::optional<fs::path> managed_path(lua_State* L, const char* filename) {
     return std::nullopt;
 }
 
+#ifndef _WIN32
+// POSIX must traverse a directory before ".." can leave it. Inside Luminosa
+// that directory belongs to the candidate, even if the live tree has changed.
+std::optional<fs::path> walk_candidate_parents(lua_State* L, const fs::path& requested) {
+    std::error_code ec;
+    const auto absolute = fs::absolute(requested, ec);
+    if (ec) return std::nullopt;
+    const fs::path logical(lua_tostring(L, lua_upvalueindex(3)));
+    const fs::path physical(lua_tostring(L, lua_upvalueindex(4)));
+    auto dir = absolute.root_path();
+    auto parents = absolute.parent_path().relative_path();
+    for (const auto& base : {logical, physical}) {
+        if (inside(absolute.generic_string(), base.native())) {
+            dir = physical;
+            parents = absolute.parent_path().lexically_relative(base);
+            break;
+        }
+    }
+    for (const auto& part : parents) {
+        if (part == ".") continue;
+        if (part == "..") {
+            dir = dir.parent_path();
+            continue;
+        }
+        dir /= part;
+        if (dir == logical) dir = physical;
+        if (dir == physical) continue;
+        if (inside(dir.native(), physical.native())) {
+            const auto key = dir.lexically_relative(physical).native();
+            lua_getfield(L, lua_upvalueindex(7), key.c_str());
+            const bool captured = lua_toboolean(L, -1);
+            lua_pop(L, 1);
+            if (!captured) return std::nullopt;
+        } else {
+            dir = fs::canonical(dir, ec);
+            if (ec || !fs::is_directory(dir, ec)) return std::nullopt;
+        }
+    }
+    return dir / absolute.filename();
+}
+#endif
+
 int load_candidate(lua_State* L, const char* filename) {
-    const auto relative = managed_path(L, filename);
+    const auto requested = wag::paths::path_from_utf8(filename);
+    std::optional<fs::path> relative;
+#ifndef _WIN32
+    if (lua_source_extension(requested) &&
+        std::find(requested.begin(), requested.end(), "..") != requested.end()) {
+        if (const auto walked = walk_candidate_parents(L, requested)) {
+            relative = managed_path(L, *walked);
+        }
+        if (!relative) {
+            // Only a live external file may satisfy this template after a
+            // candidate miss. Resolve its original spelling with POSIX lookup.
+            std::error_code ec;
+            const auto live = fs::canonical(requested, ec);
+            if (ec || inside(live.native(), lua_tostring(L, lua_upvalueindex(4)))) return -1;
+        }
+    } else
+#endif
+    {
+        relative = managed_path(L, requested);
+    }
     if (relative) {
         const auto key = file_key(*relative, [L](const std::string& parent) {
             return is_exact(L, lua_upvalueindex(5), parent);
@@ -305,7 +365,12 @@ preflight_result preflight_scripts(state& script_state,
     out.scope = reload_scope::scripts;
 
     std::error_code ec;
-    const auto base = absolute_normal_path(wag::paths::path_from_utf8(install_root) / "Luminosa", ec);
+    const auto requested = wag::paths::path_from_utf8(install_root) / "Luminosa";
+#ifdef _WIN32
+    const auto base = absolute_normal_path(requested, ec);
+#else
+    const auto base = fs::absolute(requested, ec);
+#endif
     const auto physical = ec ? fs::path{} : fs::canonical(base, ec);
     if (ec) {
         add_error(out, "Luminosa", ec.message());
@@ -337,13 +402,17 @@ preflight_result preflight_scripts(state& script_state,
 
         const auto rel = entry.path().lexically_relative(base);
         auto rel_text = wag::paths::utf8_from_path(rel);
+#ifdef _WIN32
         std::replace(rel_text.begin(), rel_text.end(), '\\', '/');
+#endif
         if (fs::is_directory(status)) {
 #ifdef _WIN32
             const auto key = file_key(rel, [&out](const auto& parent) {
                 return out.case_sensitive_dirs.contains(parent);
             });
             if (!record_directory_mode(out, entry.path(), out.case_sensitive_dirs, key, rel_text)) break;
+#else
+            out.captured_dirs.insert(std::move(rel_text));
 #endif
             continue;
         }
@@ -456,7 +525,12 @@ void install_cached_modules(state& script_state,
     };
     push_modes(candidate.case_sensitive_dirs);
     push_modes(candidate.case_sensitive_root_parents);
+#ifdef _WIN32
     lua_pushcclosure(L, cached_module_searcher, 6);
+#else
+    push_modes(candidate.captured_dirs);
+    lua_pushcclosure(L, cached_module_searcher, 7);
+#endif
     // Leave preload and native searchers in their original slots.
     lua_rawseti(L, -2, 2);
     lua_pop(L, 2);

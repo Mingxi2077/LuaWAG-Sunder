@@ -1,15 +1,42 @@
 local draw, image, c, space = wag.draw, wag.image, wag.container, wag.space
 local resolve = require("WagLib.resolve")
 local black, red, blue, gone, queued, crop, edge
-local order_pool, retired
+local order_pool, retired, phase_tile
 local step = 0
 local render = { l = -320, b = -120, w = 640, h = 240 }
+
+local function point(radius, layer)
+    wag.light.add {kind="point", x=0, y=0, radius=radius, color=0xFF000000,
+        intensity=1, layer=layer, reach="below", depth=0}
+end
+
+local function green_marker()
+    wag.light.add{kind="point", x=160, y=60, radius=16, color=0xFF00FF00,
+        intensity=1, layer=1, reach="below", depth=0}
+end
 
 local function load(name)
     return image.load_from_file(name, resolve.luminosa_dir() .. "/Project/" .. name .. ".bmp")
 end
 
+local function probe_emit_phase(phase)
+    local ok, err = pcall(draw.emit_containers)
+    if not ok then
+        assert(tostring(err):find("emit_containers 在渲染相位之外被调用", 1, true), tostring(err))
+    end
+    wag.log.info("draw-contract " .. phase .. " emit " .. (ok and "accepted" or "rejected"))
+end
+
+local function expect_commit_error(id, reason)
+    local ok, err = pcall(wag.light.commit, id)
+    assert(not ok and tostring(err):find(reason, 1, true), id .. ": " .. tostring(err))
+end
+
 function GameInit()
+    local probe = assert(package.loadlib(resolve.luminosa_dir() .. "/Project/input_batch_inject.dll",
+        "luaopen_reload_sleep_probe"))
+    local _, _, client = probe()
+    draw_contract_client = client
     -- Both size requests take effect at frame end; only the probe's own window changes.
     space.set_window_size(640, 480)
     space.set_render_size(320, 120)
@@ -21,6 +48,10 @@ function GameInit()
     wag.light.load_shader(resolve.luminosa_dir() .. "/Project")
     local pool = c.new_pool("draw-contract")
     c.register_class(1, {})
+    probe_emit_phase("init")
+    wag.light.band{id="init-empty", from=0, to=0}
+    wag.light.commit("init-empty")
+    expect_commit_error("init-empty", "已经 commit")
     local function spawn(x)
         return c.spawn(pool, { class = 1, img = green, x = x - 8, y = 8, sx = 8, sy = 16 })
     end
@@ -52,6 +83,32 @@ function MainFrameFunc()
     elseif step == 11 then
         space.set_window_size(640, 481)
         space.set_render_size(640, 481)
+    elseif step == 14 then
+        probe_emit_phase("logic")
+        c.write(phase_tile, { x = 280 })
+    elseif step == 24 then
+        local stats = wag.light.stats()
+        assert(stats.bands == 2 and stats.commits == 1 and stats.lights == 2,
+            "sleep must preserve the preceding render state")
+        expect_commit_error("spent", "已经 commit")
+    elseif step == 25 then
+        green_marker()
+        expect_commit_error("carry", "渲染相位")
+        expect_commit_error("carry", "渲染相位")
+        assert(wag.light.stats().commits == 1)
+    elseif step == 26 then
+        expect_commit_error("carry", "渲染相位")
+        wag.light.band{id="unselected", from=2, to=2}
+        wag.light.commit("unselected")
+        expect_commit_error("unselected", "已经 commit")
+    elseif step == 27 then
+        wag.light.band{id="lead", from=0, to=0}
+        wag.light.commit("lead")
+    elseif step == 28 then
+        wag.light.band{id="sleep-empty", from=11, to=11}
+        wag.light.commit("sleep-empty")
+        expect_commit_error("sleep-empty", "已经 commit")
+        assert(wag.light.stats().commits == 11)
     end
     if step == 4 or step == 5 or step == 6 then
         -- Center (312,112): the right and top edges coincide with logical render edges.
@@ -177,6 +234,7 @@ local function draw_container_order()
     spawn_tile(red, 104, 1, -4)
     spawn_tile(blue, 168, -2, -4)
     draw.emit_containers()
+    phase_tile = spawn_tile(red, 256, 0, 0)
     draw.capture_snapshot()
 end
 
@@ -240,7 +298,100 @@ function MainRenderFunc()
             "draw-order fixture expected the retired slot with a new generation")
         draw.draw_image(black, -1000, 0, 0, 120, 320, 120)
         draw.emit_containers()
+        c.kill(phase_tile)
         draw.capture_snapshot()
+    elseif step == 15 then
+        -- No explicit commit: the default end-frame pass must update hot statistics too.
+        for i = 1, 2 do
+            wag.light.add { kind="point", x=i*40, y=0, radius=40, color=0xFF000000,
+                intensity=1, layer=0, reach="below", depth=0 }
+        end
+    elseif step == 16 or step == 17 then
+        -- Exactly fill one batch; the next quad must survive both capacity and state boundaries.
+        for i = 1, 2048 do draw.draw_image(blue, 0, i, 0, 2, 2, 2) end
+        draw.draw_image(step == 16 and blue or red, 0, 2049, 100, 70, 20, 20)
+        draw.capture_snapshot()
+    elseif step == 18 then
+        -- Preserve the current complete internal key without adding public same-key promises.
+        draw.draw_image(black, -1000, 0, 0, 120, 320, 120)
+        local function translucent(x, color)
+            local function v(a,b) return {x=a,y=b,z=0,u=0,v=0,color=color} end
+            draw.draw_vertices(0,100,0,v(x,70),v(x+20,70),v(x+20,50),v(x,50))
+        end
+        translucent(20,0x80FF0000); translucent(20,0x800000FF)
+        translucent(60,0x800000FF); translucent(60,0x80FF0000)
+        draw.draw_image(blue,100,0,100,70,20,20)
+        local pool = c.new_pool("sort-source")
+        c.spawn(pool,{class=1,img=red,x=100,y=70,sx=10,sy=20,layer=100,z=0,blend=1})
+        draw.emit_containers()
+        draw.set_state{blend="Add"}
+        draw.draw_image(red,100,0,140,70,20,20)
+        draw.reset_state("blend")
+        draw.draw_image(blue,100,0,140,70,20,20)
+        draw.draw_image(red,100,0,180,70,20,20)
+        draw.draw_image(blue,100,0,188,70,20,20)
+        draw.draw_image(red,100,0,196,70,20,20)
+        -- Late low key forces actual sorting even when the earlier keys are equal.
+        draw.draw_image(black,-900,0,300,2,2,2)
+        draw.capture_snapshot()
+    elseif step == 19 then
+        -- The current sorted input index crosses 16-bit, and batch boundaries, at distinct markers.
+        local markers = {[2048]=20,[2049]=60,[65535]=100,[65536]=140,[3]=220,[2]=260}
+        for i = 65538, 1, -1 do
+            local x = markers[i]
+            draw.draw_image(x and (i%2==0 and red or blue) or black,0,i,
+                x or 0,x and 70 or 2,x and 20 or 2,x and 20 or 2)
+        end
+        wag.light.band{id="sort-cut",from=0,to=0}
+        wag.light.add{kind="point",x=0,y=0,radius=1,color=0xFF000000,
+            intensity=1,layer=0,reach="below",depth=0}
+        wag.light.commit("sort-cut")
+        -- A shorter, ordered segment must not consume indices retained from the first segment.
+        draw.draw_image(blue,-10,0,180,70,20,20)
+        draw.draw_image(red,-9,0,188,70,20,20)
+        draw.capture_snapshot()
+    elseif step == 23 then
+        wag.light.band{id="spent", from=0, to=0}
+        wag.light.commit("spent")
+        wag.light.band{id="carry", from=1, to=1}
+        point(40, 1)
+        point(40, 1)
+    elseif step == 26 or step == 31 then
+        local stats = wag.light.stats()
+        assert(stats.bands == 0 and stats.commits == 0 and stats.lights == 0 and stats.fill_ratio == 0,
+            "active render must start with its own band table and statistics")
+        draw.draw_image(black, -1, 0, 0, 120, 320, 120)
+        wag.light.band{id="restored", from=1, to=1}
+        if step == 31 then green_marker() end -- Same scene, without the rejected commit.
+        point(16, 1)
+        wag.light.commit("restored")
+        -- Cover half the retained green light after its one legal pass.
+        draw.draw_image(blue, 0, 0, 140, 80, 20, 40)
+        point(10, 1)
+        draw.capture_snapshot()
+    elseif step == 27 then
+        for i=1,10 do
+            local id = tostring(i)
+            wag.light.band{id=id, from=i, to=i}
+            if i == 1 then point(3600, i) end
+            wag.light.commit(id)
+        end
+        local stats = wag.light.stats()
+        assert(stats.commits == 10 and stats.fill_ratio > 19 and stats.fill_ratio < 20,
+            "logic work crossed the render reset")
+    elseif step == 29 then
+        for layer=0,1 do
+            local id = "fill-" .. layer
+            wag.light.band{id=id, from=layer, to=layer}
+            point(3600, layer)
+            wag.light.commit(id)
+        end
+        for i=1,257 do point(2, 0) end
+    elseif step == 30 then
+        wag.light.band{id="explicit", from=0, to=0}
+        for i=1,257 do point(2, 0) end
+        wag.light.commit("explicit")
+        for i=1,300 do point(2, 0) end
     end
 end
 
@@ -249,6 +400,14 @@ function ExtRenderFunc()
 end
 
 function OnRenderEnd()
+    if step >= 20 and step <= 22 then
+        draw.draw_image(blue, 0, 0, 0, 70, 20, 20)
+        if step == 22 then
+            wag.light.add {kind="point",x=0,y=0,radius=1,color=0xFF000000,
+                intensity=1,layer=0,reach="below",depth=0}
+        end
+        draw_contract_set_blend(step == 21)
+    end
     if step == 2 or step == 3 or step == 4 or (step >= 6 and step <= 10) then
         draw.capture_snapshot()
         wag.log.info("draw-contract requested snapshot " .. step)

@@ -22,9 +22,8 @@ local R = {
 
 -- 单槽 rep 的文件路径。
 local function path()
-    -- 用户规定：rep 文件放在 exe 同目录；后缀随意。
-    local root = wag.install_root or "."
-    return root .. "/seedgame.rep"
+    -- 录像使用所选安装根；默认与引擎可执行文件同目录。
+    return resolve.install_root() .. "/seedgame.rep"
 end
 
 -- 清空内存中的录像帧。

@@ -22,6 +22,11 @@ $expected += @(
     "logic-read pairs=1 ordered=true"
     "stale-kill-empty ok=true"
     "stale-replace-empty ok=true"
+    "impl-move-cached-pair ok=true"
+    "impl-move-one pairs=1 ordered=true"
+    "impl-shape-cached-pair pairs=1 ordered=true"
+    "impl-shape-current-source ok=true"
+    "impl-shape-cached-target pairs=1 ordered=true"
     "replacement-live pairs=1 ordered=true"
     "first-render-begin ok=true"
     "pause-registered ok=true"
@@ -34,7 +39,7 @@ $expected += @(
     "after-kill-empty ok=true"
     "resumed-live pairs=1 ordered=true"
     "resumed-render-begin ok=true"
-    "summary callbacks=18 failures=0"
+    "summary callbacks=23 failures=0"
 )
 
 $expectedSorted = ($expected | Sort-Object -CaseSensitive) -join "`n"

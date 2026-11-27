@@ -64,6 +64,26 @@ struct gl_api {
     using ptrdiff_t_ = std::intptr_t;   ///< GLintptr
     using sizeiptr_t = std::ptrdiff_t;  ///< GLsizeiptr
 
+    using pfn_gen_queries = void (*)(int_t n, uint_t* ids);
+    using pfn_delete_queries = void (*)(int_t n, const uint_t* ids);
+    using pfn_query_counter = void (*)(uint_t id, enum_t target);
+    using pfn_get_query_iv = void (*)(enum_t target, enum_t pname, int_t* params);
+    using pfn_get_query_object_uiv = void (*)(uint_t id, enum_t pname, uint_t* params);
+    using pfn_get_query_object_ui64v = void (*)(uint_t id, enum_t pname, std::uint64_t* params);
+
+    static constexpr enum_t timestamp = 0x8E28;
+    static constexpr enum_t query_counter_bits = 0x8864;
+    static constexpr enum_t query_result = 0x8866;
+    static constexpr enum_t query_result_available = 0x8867;
+
+    // Unconditional declarations keep this type identical across PRIVATE flags.
+    static pfn_gen_queries gen_queries;
+    static pfn_delete_queries delete_queries;
+    static pfn_query_counter query_counter;
+    static pfn_get_query_iv get_query_iv;
+    static pfn_get_query_object_uiv get_query_object_uiv;
+    static pfn_get_query_object_ui64v get_query_object_ui64v;
+
  /// `GL_NO_ERROR`（规范固定为 0）。
     inline static constexpr enum_t no_error = 0;
 

@@ -13,6 +13,7 @@
 #include "script/collide_hook.hpp"
 
 #include "container/collide.hpp"
+#include "devtools/seam.hpp"
 #include "engine/engine.hpp"
 #include "error/error.hpp"
 #include "script/state.hpp"
@@ -41,7 +42,9 @@ void run_collisions(engine& eng) {
     st = collision_stats{};
 
     auto& reqs = eng.collision_requests();
+    WAG_SEAM_COLLISION(main_begin, reqs.size());
     if (reqs.empty()) {
+        WAG_SEAM_COLLISION(finish, 0);
         return;
     }
 
@@ -68,14 +71,16 @@ void run_collisions(engine& eng) {
             world.check(r.group_a, r.group_b, &collect, &hits);
             st.candidates += world.candidate_count();
         } else {
- // check_one 不走网格：它扫描全部条目 ⇒ 候选数 = items 数
+            // Lua 统计按本轮条目数计候选；TRACE 扫描数取自查询，失效来源为零。
             world.check_one(r.handle, r.group_b, &collect, &hits);
             st.candidates += world.item_count();
         }
 
         std::string err;
+        WAG_SEAM_COLLISION(callback_begin, hits.size() / 2);
         const bool ok =
             sc.call_collision(r.callback_ref, hits.data(), hits.size(), &err);
+        WAG_SEAM_COLLISION(callback_end, 0);
         sc.unref(r.callback_ref);
         r.callback_ref = -1;
         if (!ok) {
@@ -88,11 +93,14 @@ void run_collisions(engine& eng) {
 
     const auto t1 = std::chrono::steady_clock::now();
     st.last_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    WAG_SEAM_COLLISION(finish, 0);
 }
 
 void drop_collisions(engine& eng) {
     auto& reqs = eng.collision_requests();
+    WAG_SEAM_COLLISION(pause_begin, reqs.size());
     if (reqs.empty()) {
+        WAG_SEAM_COLLISION(finish, 0);
         return;
     }
     auto& sc = eng.script();
@@ -101,6 +109,7 @@ void drop_collisions(engine& eng) {
         r.callback_ref = -1;
     }
     reqs.clear();
+    WAG_SEAM_COLLISION(finish, 0);
 }
 
 } // namespace wag::script

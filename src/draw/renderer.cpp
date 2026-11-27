@@ -45,6 +45,7 @@
 // + `SDL_GetError`（SDL_error.h）。
 // ⇒ 零新依赖：这是 SDL3 核心，不是 SDL_image。
 #include <SDL3/SDL_error.h>
+#include <SDL3/SDL_video.h>
 #include <SDL3/SDL_surface.h>
 #include <SDL3/SDL_iostream.h> // SDL_LoadFile（外置 GLSL 探针用）
 #include <SDL3/SDL_timer.h>   // SDL_GetTicks（效果探针的 u_time，仅探针）
@@ -594,6 +595,15 @@ bool renderer::adopt_context(platform::gl_context ctx) {
     return true;
 }
 
+void renderer::destroy_context() {
+#if defined(WAG_HAVE_SDL3)
+    if (ctx_.is_valid() && !SDL_GL_DestroyContext(static_cast<SDL_GLContext>(ctx_.handle))) {
+        log::warn("draw", log::format("销毁图形上下文失败", SDL_GetError()));
+    }
+#endif
+    ctx_ = {};
+}
+
 // =============================================================================
 // 帧开始：两段清屏 + 视口/scissor + ②→NDC 矩阵
 // =============================================================================
@@ -612,17 +622,21 @@ void renderer::reset_for_reload() noexcept {
 void renderer::begin_frame(const space::transform& transform,
                            const space::rect& viewport,
                            const platform::window::frame_geometry& geom) {
+    begin_light_stats_cycle_(); // 独立原生调用从此处开始一个周期。
+    begin_render_frame_(transform, viewport, geom);
+}
+
+void renderer::begin_render_frame_(const space::transform& transform,
+                                   const space::rect& viewport,
+                                   const platform::window::frame_geometry& geom) {
  // 【本帧常量，只在这里写一次】顶点变换在收集时用，视口与矩阵在这里用。
     transform_ = transform;
 
- // 【每帧光照状态清零】带/计数/超限标记都是"本帧"的。
+ // 带、已提交位与脚本可见的统计都在活动渲染开始时重置。
     bands_.clear();
     frame_commits_ = 0;
     frame_lights_max_ = 0;
     frame_fill_px_ = 0;
-    new_over_lights_ = false;
-    new_over_fill_ = false;
-    new_over_commits_ = false;
     band_mask_active_ = false;
 
  // 【display_scale_ 只作诊断】渲染几何一次都不读它（见文件头部第 91 行那段）。
@@ -770,6 +784,10 @@ void renderer::begin_frame(const space::transform& transform,
 // =============================================================================
 
 void renderer::end_frame() {
+    end_frame_(nullptr);
+}
+
+void renderer::end_frame_(std::optional<bool>* blend_for_present) {
  // 【职责边界】①排序 + 发射（绘序统一管线）②帧末 flush（触发③）
  // ③帧末销毁挂起的纹理（"卸载在帧末生效"）
  // "全屏回画 + 效果"与"绑回屏幕"随屏幕与画布那批落地。
@@ -777,10 +795,12 @@ void renderer::end_frame() {
  // 【它不呈现】呈现是阶段 12 的事，属于窗口（platform::window::present）。
  // 把换缓冲放在这里会让"谁负责呈现"有两个答案。
 #if defined(WAG_HAVE_SDL3)
-    sort_and_emit_draws_();
+    sort_and_emit_draws_(blend_for_present);
     flush_batch_();
     render_light_pass_(); // 未 commit 的光：帧末按默认单带走一次
  // 【探针的调用点已移到阶段 12（快照之后）】见 frame.cpp 的 stage_present
+#else
+    (void)blend_for_present;
 #endif
  // 【必须在 flush 之后】本帧已收集的绘制项此刻都已经绑过、画完了，删除才安全。
     flush_pending_destroy_tex_();
@@ -891,16 +911,27 @@ void renderer::set_present_filter(present_filter filter) noexcept {
     present_filter_ = filter;
 }
 
+bool renderer::can_present_() const noexcept {
+    return ctx_.is_valid() && scene_target_.fbo != 0 && output_w_ > 0 && output_h_ > 0;
+}
+
 void renderer::present_frame() {
+    present_frame_(std::nullopt);
+}
+
+void renderer::present_frame_(std::optional<bool> blend_before_flush) {
 #if defined(WAG_HAVE_SDL3)
-    if (!ctx_.is_valid() || scene_target_.fbo == 0 || output_w_ <= 0 ||
-        output_h_ <= 0) {
+    if (!can_present_()) {
         return;
     }
     unbind_render_target_();
     ensure_present_resources_();
 
-    const GLboolean blend_was = glIsEnabled(GL_BLEND);
+    if (!blend_before_flush.has_value()) {
+        WAG_SEAM_MARK(render_trace::present_blend_query_begin);
+        blend_before_flush = glIsEnabled(GL_BLEND) == GL_TRUE;
+        WAG_SEAM_MARK(render_trace::present_blend_query_end);
+    }
 
     const auto fit = space::fit_into(
         scene_target_.w, scene_target_.h, output_w_, output_h_,
@@ -910,6 +941,9 @@ void renderer::present_frame() {
     present_box_ = space::fit_mapping_rect(fit, pixels);
 
     gl_api::bind_framebuffer(GL_FRAMEBUFFER, 0);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_bind, 0);
+#endif
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glViewport(0, 0, output_w_, output_h_);
@@ -938,11 +972,13 @@ void renderer::present_frame() {
     gl_api::use_program(0);
     glViewport(0, 0, output_w_, output_h_);
     // present 自己关过混合；恢复给下一帧的字形/半透明内容。
-    if (blend_was == GL_TRUE) {
+    if (*blend_before_flush) {
         glEnable(GL_BLEND);
     } else {
         glDisable(GL_BLEND);
     }
+#else
+    (void)blend_before_flush;
 #endif
 }
 
@@ -1813,7 +1849,7 @@ void renderer::collect_triangles_(const vertex* gpu, std::size_t count,
 // 排序 + 发射（end_frame）—— 批缓冲此时退为"发射目标"
 // =============================================================================
 
-void renderer::sort_and_emit_draws_() {
+void renderer::sort_and_emit_draws_(std::optional<bool>* blend_for_present) {
  // ---- 按完整排序键排序（创建序保证同键项顺序确定）----
  // 画布/目标（常量 screen）→ 阶段 → layer → z → 来源 → 混合状态
  // → 创建序。每个绘制项入队时分配独立创建序，因此无需稳定排序。
@@ -1844,10 +1880,38 @@ void renderer::sort_and_emit_draws_() {
         }
         return a.sequence < b.sequence;
     };
-    if (!std::is_sorted(draw_items_.begin(), draw_items_.end(),
-                        draw_item_less)) {
+    bool already_sorted;
+    {
+#if defined(WAG_DEVTOOLS_TRACE)
+        render_trace::count(render_trace::counter::items, draw_items_.size());
+        render_trace::cpu_scope timing(render_trace::timer::sort_check);
+#endif
+        already_sorted = std::is_sorted(draw_items_.begin(), draw_items_.end(),
+                                        draw_item_less);
+    }
+    if (!already_sorted) {
+#if defined(WAG_DEVTOOLS_TRACE)
+        render_trace::cpu_scope timing(render_trace::timer::sort);
+#endif
         std::sort(draw_items_.begin(), draw_items_.end(), draw_item_less);
     }
+
+#if defined(WAG_DEVTOOLS_TRACE)
+    if (blend_for_present != nullptr) WAG_SEAM_MARK(render_trace::end_frame_sort_done);
+#endif
+    // 仅普通单段帧可提前取值。帧末仍有灯时，合成会切换 GL_BLEND。
+    if (blend_for_present != nullptr && frame_commits_ == 0 && lights_.empty() &&
+        !draw_items_.empty() && can_present_()) {
+        WAG_SEAM_MARK(render_trace::post_sort_blend_query_begin);
+        const bool enabled = glIsEnabled(GL_BLEND) == GL_TRUE;
+        WAG_SEAM_MARK(render_trace::post_sort_blend_query_end);
+        *blend_for_present = enabled;
+    }
+
+#if defined(WAG_DEVTOOLS_TRACE)
+    if (blend_for_present != nullptr) WAG_SEAM_MARK(render_trace::end_frame_emit_begin);
+    render_trace::cpu_scope emit_timing(render_trace::timer::emit);
+#endif
 
  // ---- 逐项发射进批缓冲 ----
  // 【触发① 装不下】项的顶点/索引放不下 ⇒ 先 flush（保持提交顺序）。
@@ -1872,6 +1936,7 @@ void renderer::sort_and_emit_draws_() {
     for (int k = 0; k < 4; ++k) {
         pending_params_[k] = 0.0f;
     }
+
 
     for (const draw_item& item : draw_items_) {
  // ---- 触发②：纹理或混合状态变了 ⇒ 先把攒的送走，再换状态 ----
@@ -1908,6 +1973,10 @@ void renderer::sort_and_emit_draws_() {
              fog_changed ||
              shader_changed || params_changed || inv_changed) &&
             batch_index_count_ != 0) {
+#if defined(WAG_DEVTOOLS_TRACE)
+            render_trace::count_state_break(tex_changed, blend_changed, alpha_changed, vcolor_changed,
+                                            fog_changed, shader_changed, params_changed, inv_changed);
+#endif
             flush_batch_();
         }
  // 【为什么状态更新在 if 外面】缓冲区为空时不必 flush 一个空批，
@@ -1946,6 +2015,11 @@ void renderer::sort_and_emit_draws_() {
  // ---- 触发①：装不下 ----
         if (batch_vertex_count_ + item.vertex_count > batch_buffer_capacity ||
             batch_index_count_ + item.index_count > batch_buffer_capacity * 3) {
+#if defined(WAG_DEVTOOLS_TRACE)
+            if (batch_index_count_ != 0) {
+                render_trace::count(render_trace::counter::capacity_breaks);
+            }
+#endif
             flush_batch_();
         }
 
@@ -1978,6 +2052,11 @@ void renderer::sort_and_emit_draws_() {
         batch_vertex_count_ += item.vertex_count;
     }
 
+#if defined(WAG_DEVTOOLS_TRACE)
+    if (batch_index_count_ != 0) {
+        render_trace::count(render_trace::counter::segment_end_breaks);
+    }
+#endif
     flush_batch_(); // 触发③：帧末（把最后一批送走）
 
     draw_items_.clear();
@@ -1989,6 +2068,13 @@ void renderer::flush_batch_() {
     if (batch_index_count_ == 0) {
         return;
     }
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::cpu_scope submit_timing(render_trace::timer::submit);
+    render_trace::count(render_trace::counter::batches);
+    render_trace::count(render_trace::counter::upload_bytes,
+                        batch_vertex_count_ * sizeof(vertex) +
+                        batch_index_count_ * sizeof(std::uint16_t));
+#endif
 
  // ---- 一次 flush = 一整套状态（8.1 的最小实例）----
  // flush 触发②（状态变化）落地后，这里的状态在入批时已经比较过；
@@ -2192,14 +2278,23 @@ void renderer::ensure_staged_snapshot_(int fb_w, int fb_h) {
         fail_internal("staged 快照：glGenFramebuffers 返回 0");
     }
     gl_api::bind_framebuffer(gl_api::framebuffer, staged_fbo_);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_bind, staged_fbo_);
+#endif
     gl_api::framebuffer_texture_2d(gl_api::framebuffer, gl_api::color_attachment0,
                                    GL_TEXTURE_2D, staged_color_tex_, 0);
     if (gl_api::check_framebuffer_status(gl_api::framebuffer) !=
         gl_api::framebuffer_complete) {
         gl_api::bind_framebuffer(gl_api::framebuffer, 0);
+#if defined(WAG_DEVTOOLS_TRACE)
+        render_trace::target(render_trace::target_restore, 0);
+#endif
         fail_internal("staged 快照 FBO 不完整（尺寸 = fb 像素尺寸）");
     }
     gl_api::bind_framebuffer(gl_api::framebuffer, 0);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_restore, 0);
+#endif
 
     const gl_api::enum_t build_err = gl_api::get_error();
     if (build_err != gl_api::no_error) {
@@ -2226,10 +2321,16 @@ void renderer::capture_staged_snapshot() {
     glDisable(GL_SCISSOR_TEST);
     gl_api::bind_framebuffer(gl_api::read_framebuffer, 0);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, staged_fbo_);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_bind, staged_fbo_);
+#endif
     gl_api::blit_framebuffer(0, 0, output_w_, output_h_, 0, 0, output_w_,
                              output_h_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     gl_api::bind_framebuffer(gl_api::read_framebuffer, 0);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, 0);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_restore, 0);
+#endif
     glEnable(GL_SCISSOR_TEST);
 
     const gl_api::enum_t blit_err = gl_api::get_error();
@@ -2859,11 +2960,18 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
     gl_api::gen_framebuffers(1, &temp_fbo);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, temp_fbo);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_bind, temp_fbo);
+#endif
     gl_api::framebuffer_texture_2d(gl_api::draw_framebuffer, gl_api::color_attachment0,
                                    GL_TEXTURE_2D, s.tex, 0);
     if (gl_api::check_framebuffer_status(gl_api::draw_framebuffer) !=
         gl_api::framebuffer_complete) {
         gl_api::bind_framebuffer(gl_api::draw_framebuffer, previous_draw);
+#if defined(WAG_DEVTOOLS_TRACE)
+        render_trace::target(render_trace::target_restore,
+                             static_cast<std::uint32_t>(previous_draw));
+#endif
         gl_api::delete_framebuffers(1, &temp_fbo);
  // 槽位回退走卸载路径（销毁纹理、代数 +1、归还 free-list、移出名字表）
  // —— 不手写第二份清理（两份清理迟早分歧）。
@@ -2885,6 +2993,10 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
     WAG_SEAM_EVENT(resource, devtools::reload_tag::snapshot_copy, 1);
     gl_api::bind_framebuffer(gl_api::read_framebuffer, previous_read);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, previous_draw);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_restore,
+                         static_cast<std::uint32_t>(previous_draw));
+#endif
     if (scissor_enabled) glEnable(GL_SCISSOR_TEST);
     gl_api::delete_framebuffers(1, &temp_fbo); // 纹理留着 —— 它才是图片
 
@@ -2955,7 +3067,7 @@ void renderer::collect_triangles_(const vertex* gpu, std::size_t count,
     (void)shader_program;
 }
 
-void renderer::sort_and_emit_draws_() {}
+void renderer::sort_and_emit_draws_(std::optional<bool>*) {}
 
 // 【无依赖档的 image_texture_】draw_vertices / draw_mesh **不在档位守卫里**，
 // 它们会调这个助手 ⇒ 必须有这一支，否则链接期缺符号。

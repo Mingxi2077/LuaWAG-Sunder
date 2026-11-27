@@ -42,7 +42,12 @@
 namespace wag {
 enum class render_stage : std::uint8_t;
 }
+namespace wag::time {
+struct frame_pipeline;
+}
 
+#include <optional>
+#include <utility>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -444,6 +449,8 @@ public:
  /// 【副作用（2026-10-15 起）：取回 GL 3.3 入口】
  /// 见 draw/gl_api.hpp。取失败 ⇒ L3 终止（不静默、不回退）。
     bool adopt_context(platform::gl_context ctx);
+    /// 正常退出时，由关闭序列在 query 退役之后、窗口销毁之前调用。
+    void destroy_context();
 
  /// 是否已经拿到上下文。
     [[nodiscard]] bool has_context() const noexcept { return ctx_.is_valid(); }
@@ -671,7 +678,7 @@ public:
                             std::int64_t to, std::string& err);
 
  /// 合成一条带（D3：每带最多一次；光恰合成一次）。
-    bool light_commit(const std::string& id, std::string& err);
+    bool light_commit(const std::string& id, std::string& err, bool draws_allowed = true);
 
  /// 这个 layer 是否落在某个已声明的带内。
     [[nodiscard]] bool light_layer_in_band(std::int64_t layer) const;
@@ -702,13 +709,13 @@ public:
     [[nodiscard]] std::size_t light_count() const noexcept { return lights_.size(); }
     [[nodiscard]] std::size_t occluder_count() const noexcept;
 
- /// 光照统计快照（；帧末取一次，取后清零帧内计数）。
+ /// 本运行周期的诊断快照；读取只消费首次预算告警。
     struct light_stats_snapshot {
         std::uint32_t lights = 0;      ///< 本帧最大提交数
         std::uint32_t occluders = 0;   ///< 池内存活
         std::uint32_t bands = 0;       ///< 本帧声明带数
-        std::uint32_t commits = 0;     ///< 本帧合成次数
-        std::uint64_t fill_px = 0;     ///< 本帧光图填充像素
+        std::uint32_t commits = 0;     ///< 本周期成功的显式 commit 数，含空选集
+        std::uint64_t fill_px = 0;     ///< 逐灯取整的填充估算，超出表示范围时饱和为 UINT64_MAX
         double fill_ratio = 0.0;       ///< fill_px / 光图像素
         bool over_lights = false;      ///< 本帧跨过 >256
         bool over_fill = false;        ///< 本帧跨过 >32×
@@ -726,7 +733,7 @@ public:
         return frame_lights_max_;
     }
     [[nodiscard]] double light_fill_ratio_now() const noexcept {
-        return light_fill_ratio_();
+        return light_fill_ratio_(frame_fill_px_);
     }
 
 
@@ -1225,6 +1232,24 @@ public:
     void draw_frozen_snapshot();
 
 private:
+    friend struct time::frame_pipeline;
+    struct light_budget_readings {
+        std::uint32_t lights = 0;
+        std::uint32_t commits = 0;
+        double fill_ratio = 0.0;
+    };
+    void begin_light_stats_cycle_() noexcept {
+        cycle_light_stats_ = {};
+        cycle_light_warnings_ = {};
+    }
+    std::pair<light_stats_snapshot, light_budget_readings> take_light_stats_and_warnings_() noexcept;
+    void begin_render_frame_(const space::transform& transform, const space::rect& viewport,
+                             const platform::window::frame_geometry& geom);
+    [[nodiscard]] light_stats_snapshot current_light_stats_() const noexcept;
+    // 帧管线提供本轮的接收位置。原生独立调用在呈现时读取当前 GL 状态。
+    void end_frame_(std::optional<bool>* blend_for_present);
+    void present_frame_(std::optional<bool> blend_before_flush);
+
  // -------------------------------------------------------------------------
  // 四顶点提交的**唯一实现**（draw_image / draw_quad 共用）
  // -------------------------------------------------------------------------
@@ -1415,16 +1440,16 @@ private:
     std::string light_shader_dir_;
     bool light_prog_dirty_ = true;
 
- // 帧内光照计数（；begin_frame 清零，take 取走）
+ // 脚本读取上一次 begin_frame 以来的渲染状态；显式 commit 也参与呈现路径选择。
     std::uint32_t frame_commits_ = 0;
     std::uint32_t frame_lights_max_ = 0;
     std::uint64_t frame_fill_px_ = 0;
     bool warned_light_count_ = false;
     bool warned_fill_ = false;
     bool warned_commits_ = false;
-    bool new_over_lights_ = false;
-    bool new_over_fill_ = false;
-    bool new_over_commits_ = false;
+    // 一个运行周期可在逻辑钩子和渲染阶段各有提交，也可以全程休眠。
+    light_stats_snapshot cycle_light_stats_{};
+    light_budget_readings cycle_light_warnings_{}; // 首次越线时的读数，跨渲染清表保留到周期末。
     light_stats_snapshot last_light_stats_{};
 
  /// 带（每帧声明；帧末清空）
@@ -1664,10 +1689,11 @@ private:
 
  /// 渲染目标：确保存在（尺寸/格式变了就重建）
     void ensure_render_target_(render_target& t, int w, int h, bool hdr);
+    [[nodiscard]] bool can_present_() const noexcept;
     /// present pass：建 shader / VAO / VBO（一次）。
     void ensure_present_resources_();
  /// 灯光填充率：**唯一来源**（警告、快照、Lua stats 共用同一分母）
-    [[nodiscard]] double light_fill_ratio_() const noexcept;
+    [[nodiscard]] double light_fill_ratio_(std::uint64_t fill_px) const noexcept;
  /// 渲染目标：销毁（幂等）
     void destroy_render_target_(render_target& t);
  /// 渲染目标：绑定为当前绘制目标（保存并改写 viewport/scissor）
@@ -1767,7 +1793,7 @@ private:
  /// 画布/目标（当前常量 screen）→ 阶段 → layer → z → 来源（池/脚本）
  /// → 混合状态（随混合状态批落地）→ 创建序。
  /// 每个绘制项分配独立创建序，因此相同前置排序键的项目仍按收集顺序排列。
-    void sort_and_emit_draws_();
+    void sort_and_emit_draws_(std::optional<bool>* blend_for_present = nullptr);
 
  /// **flush**：把批缓冲里攒的图元一次性提交（设状态 → 上传 VBO/IBO → draw）。
  ///

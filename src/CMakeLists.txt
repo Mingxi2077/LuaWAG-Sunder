@@ -44,7 +44,9 @@ add_subdirectory(devtools)
 if(WAG_DEVTOOLS_TRACE)
     target_link_libraries(wag_engine PRIVATE wag_devtools)
     target_link_libraries(wag_script PRIVATE wag_devtools)
+    target_link_libraries(wag_container PRIVATE wag_devtools)
     target_link_libraries(wag_draw PRIVATE wag_devtools)
+    target_link_libraries(wag_platform PRIVATE wag_devtools)
 endif()
 
 # 【游戏开发期的诊断导出】与上面那条是**两个受众、两个目录**：
@@ -58,6 +60,9 @@ add_subdirectory(diagnostics)
 # -----------------------------------------------------------------------------
 
 add_executable(LuaWAG main.cpp)
+if(TARGET wag_deploy_runtime)
+    add_dependencies(LuaWAG wag_deploy_runtime)
+endif()
 
 # 【Debug 保留终端，Release 用 GUI 子系统】2026-11-19 定。
 #   Debug：CUI，开发者能看 stderr / printf。
@@ -91,6 +96,8 @@ endif()
 #   加进源列表 ⇒ MinGW 下 CMake 会自动用 windres 编译它。
 #   版本号来自 `project(VERSION ...)`，不在这里重复写。
 if(WIN32)
+    set_property(SOURCE "${CMAKE_BINARY_DIR}/version.rc" APPEND PROPERTY
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/LuaWAG.manifest")
     target_sources(LuaWAG PRIVATE ${CMAKE_BINARY_DIR}/version.rc)
     target_sources(LuaWAG PRIVATE ${CMAKE_BINARY_DIR}/icon.rc)
 endif()
@@ -110,25 +117,25 @@ endif()
 #   LuaJIT 在 deps.cmake 里是 `find_library` 找到的**裸路径**，不是导入目标
 #   ⇒ `TARGET_RUNTIME_DLLS` 看不见它的 DLL。而 exe 的导入表里确实有它。
 #   ⇒ 从库文件所在的 ucrt64 根推 `bin/lua51.dll`；找不到就跳过（不构建失败）。
-set(WAG_EXTRA_RUNTIME_DLLS "")
-if(WAG_LUAJIT_LIBRARY)
-    get_filename_component(_wag_luajit_libdir "${WAG_LUAJIT_LIBRARY}" DIRECTORY)
-    get_filename_component(_wag_ucrt_root "${_wag_luajit_libdir}" DIRECTORY)
-    if(EXISTS "${_wag_ucrt_root}/bin/lua51.dll")
-        list(APPEND WAG_EXTRA_RUNTIME_DLLS "${_wag_ucrt_root}/bin/lua51.dll")
-    endif()
-endif()
-
-add_custom_command(TARGET LuaWAG POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_RUNTIME_DLLS:LuaWAG> ${WAG_EXTRA_RUNTIME_DLLS}
-            $<TARGET_FILE_DIR:LuaWAG>
-    COMMAND_EXPAND_LISTS
-    COMMENT "复制运行时依赖到框架目录")
-
-# 【传递依赖】TARGET_RUNTIME_DLLS 只给直接链接目标；SDL3.dll 自己的
-#   libiconv-2.dll 不在其中。用 exe 的真实导入表递归求闭包，避免漏 DLL。
 if(WIN32)
+    set(WAG_EXTRA_RUNTIME_DLLS "")
+    if(WAG_LUAJIT_LIBRARY)
+        get_filename_component(_wag_luajit_libdir "${WAG_LUAJIT_LIBRARY}" DIRECTORY)
+        get_filename_component(_wag_ucrt_root "${_wag_luajit_libdir}" DIRECTORY)
+        if(EXISTS "${_wag_ucrt_root}/bin/lua51.dll")
+            list(APPEND WAG_EXTRA_RUNTIME_DLLS "${_wag_ucrt_root}/bin/lua51.dll")
+        endif()
+    endif()
+
+    add_custom_command(TARGET LuaWAG POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_RUNTIME_DLLS:LuaWAG> ${WAG_EXTRA_RUNTIME_DLLS}
+                $<TARGET_FILE_DIR:LuaWAG>
+        COMMAND_EXPAND_LISTS
+        COMMENT "复制运行时依赖到框架目录")
+
+    # 【传递依赖】TARGET_RUNTIME_DLLS 只给直接链接目标；SDL3.dll 自己的
+    #   libiconv-2.dll 不在其中。用 exe 的真实导入表递归求闭包，避免漏 DLL。
     add_custom_command(TARGET LuaWAG POST_BUILD
         COMMAND ${CMAKE_COMMAND}
                 -DWAG_EXE=$<TARGET_FILE:LuaWAG>

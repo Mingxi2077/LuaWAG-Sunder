@@ -10,6 +10,7 @@
 #include "draw/renderer.hpp"
 
 #include "draw/gl_api.hpp"
+#include "devtools/seam.hpp"
 #include "error/error.hpp"
 #include "log/log.hpp"
 
@@ -72,10 +73,17 @@ void renderer::ensure_render_target_(render_target& t, int w, int h, bool hdr) {
     GLint previous_draw = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, t.fbo);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_bind, t.fbo);
+#endif
     gl_api::framebuffer_texture_2d(gl_api::draw_framebuffer, gl_api::color_attachment0,
                                    GL_TEXTURE_2D, t.tex, 0);
     const auto status = gl_api::check_framebuffer_status(gl_api::draw_framebuffer);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, previous_draw);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_restore,
+                         static_cast<std::uint32_t>(previous_draw));
+#endif
     if (status != gl_api::framebuffer_complete) {
         fail_internal("渲染目标 FBO 不完整（尺寸或格式不被支持）");
     }
@@ -100,6 +108,9 @@ void renderer::bind_render_target_(render_target& t) {
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous.draw_fbo);
 
     gl_api::bind_framebuffer(gl_api::framebuffer, t.fbo);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_bind, t.fbo);
+#endif
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, t.w, t.h);
 }
@@ -111,6 +122,10 @@ void renderer::unbind_render_target_() {
     const auto& previous = target_bindings_.back();
     gl_api::bind_framebuffer(gl_api::read_framebuffer, previous.read_fbo);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, previous.draw_fbo);
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::target(render_trace::target_restore,
+                         static_cast<std::uint32_t>(previous.draw_fbo));
+#endif
     glViewport(previous.viewport[0], previous.viewport[1], previous.viewport[2], previous.viewport[3]);
     glScissor(previous.scissor[0], previous.scissor[1], previous.scissor[2], previous.scissor[3]);
     if (previous.scissor_enabled) {

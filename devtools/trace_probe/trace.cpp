@@ -15,7 +15,11 @@
 namespace wag::trace {
 namespace {
 
-constexpr std::size_t kCapacity = 4096;
+#ifndef WAG_TRACE_RECORDS
+#define WAG_TRACE_RECORDS 4096
+#endif
+constexpr std::size_t kCapacity = WAG_TRACE_RECORDS;
+static_assert(kCapacity > 0, "The developer trace needs at least one record");
 
 std::array<record, kCapacity> g_ring{};
 std::size_t g_head = 0;      ///< 下一条要写的位置

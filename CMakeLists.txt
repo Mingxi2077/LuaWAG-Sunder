@@ -129,6 +129,6 @@ include(cmake/deploy_runtime.cmake)
 
 add_subdirectory(src)
 add_subdirectory(bench EXCLUDE_FROM_ALL)
-if(WIN32 AND NOT WAG_NO_EXTERNAL_DEPS)
+if(NOT WAG_NO_EXTERNAL_DEPS)
     add_subdirectory(tests EXCLUDE_FROM_ALL)
 endif()

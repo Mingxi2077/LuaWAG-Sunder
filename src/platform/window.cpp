@@ -39,6 +39,9 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__linux__)
+#include <filesystem>
+#include <system_error>
 #endif
 
 #include <array>
@@ -48,6 +51,9 @@
 
 #include "platform/input_event.hpp"
 #include "platform/icon_png.hpp"
+#if defined(WAG_DEVTOOLS_TRACE)
+#include "devtools/seam.hpp"
+#endif
 
 #if defined(WAG_HAVE_SDL3)
 #include <SDL3/SDL.h>
@@ -131,6 +137,10 @@ std::string executable_dir() {
     WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), out.data(),
                         need, nullptr, nullptr);
     return out;
+#elif defined(__linux__)
+    std::error_code ec;
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::string{} : exe.parent_path().string();
 #else
     // 【待定】其它平台怎么取。**尚未决策** —— 而"平台无关性方案"本身也待定
     //   （见 window.hpp 里的候选甲/乙）。这里返回空串 ⇒ 调用方报"必需件缺失"。
@@ -354,7 +364,9 @@ bool window::set_size(double w, double h) {
     //     成功"要诚实。而"到底延迟多久"由引擎在下一帧读到真实尺寸后自然纠正。
     int got_w = 0;
     int got_h = 0;
-    SDL_GetWindowSize(as_window(native_handle_), &got_w, &got_h);
+    if (!SDL_GetWindowSize(as_window(native_handle_), &got_w, &got_h)) {
+        return false;
+    }
 
     // 【为什么允许 1 像素的差】有些平台在换算单位时会取整（例如把请求值
     //   按显示缩放来回换算一次）。差 1 像素不是"没被满足"，而"差很多"才是。
@@ -628,7 +640,11 @@ void window::present() {
 #if defined(WAG_HAVE_SDL3)
     // vsync 默认关闭，因此本调用不阻塞。
     if (native_handle_ != nullptr) {
-        SDL_GL_SwapWindow(as_window(native_handle_));
+        [[maybe_unused]] const bool swapped = SDL_GL_SwapWindow(as_window(native_handle_));
+#if defined(WAG_DEVTOOLS_TRACE)
+        // Window callbacks may also present. Only the main thread owns the trace ring.
+        if (SDL_IsMainThread()) WAG_SEAM_EVENT(core, 6000, static_cast<std::uint32_t>(swapped));
+#endif
     }
 #endif
 }

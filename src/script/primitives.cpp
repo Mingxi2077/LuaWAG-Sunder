@@ -2968,6 +2968,9 @@ hit_entry parse_hit(lua_State* L, int t) {
 // -----------------------------------------------------------------------------
 int l_draw_emit_containers(lua_State* L) {
     auto& eng = engine_of(L);
+    if (!eng.draws_allowed()) {
+        return luaL_error(L, "emit_containers 在渲染相位之外被调用");
+    }
     auto& pools = eng.containers();
     auto& rend = eng.renderer();
 
@@ -4166,11 +4169,15 @@ int l_light_band(lua_State* L) {
 /// wag.light.commit(id)
 int l_light_commit(lua_State* L) {
     const char* id = luaL_checkstring(L, 1);
-    std::string err;
-    if (!engine_of(L).renderer().light_commit(id, err)) {
-        return luaL_error(L, "light.commit 失败：%s", err.c_str());
+    auto& eng = engine_of(L);
+    {
+        std::string err;
+        if (eng.renderer().light_commit(id, err, eng.draws_allowed())) {
+            return 0;
+        }
+        lua_pushfstring(L, "light.commit 失败：%s", err.c_str());
     }
-    return 0;
+    return lua_error(L);
 }
 
 int l_light_exposure(lua_State* L) {
@@ -4331,8 +4338,10 @@ int l_fs_list_files(lua_State* L) {
             }
             std::string rel = wag::paths::utf8_from_path(
                 e.path().lexically_relative(root));
- // 脚本侧约定用 `/`；Windows 原生路径可能给 `\`。
+#if defined(_WIN32)
+            // Windows 的目录分隔符在脚本侧用 /；POSIX 文件名可含反斜杠。
             std::replace(rel.begin(), rel.end(), '\\', '/');
+#endif
             if (!rel.empty()) {
                 files.push_back(rel);
             }

@@ -24,7 +24,18 @@ int main(int argc, char** argv) {
             const std::string expected(argv[2]);
             require(expected == "accepted" || expected == "rejected", "unknown bootstrap outcome");
             const auto result = wag::script::preflight_scripts(state, root.string());
-            require(result.checked == 1, "bootstrap fixture was not captured");
+            std::size_t expected_checked = 1;
+#if defined(__linux__)
+            // Linux matches the actual directory entry's suffix, even on a case-folded mount.
+            unsigned fixture_files = 0;
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(root / "Luminosa")) {
+                if (!entry.is_regular_file()) continue;
+                ++fixture_files;
+                expected_checked = entry.path().extension() == ".lua" ? 1u : 0u;
+            }
+            require(fixture_files == 1, "expected one bootstrap fixture file");
+#endif
+            require(result.checked == expected_checked, "wrong bootstrap fixture source count");
             require(result.ok == (expected == "accepted"), "wrong case-sensitive bootstrap outcome");
             if (result.ok) require(result.bootstrap_path == "WagLib/init.lua", "wrong bootstrap selected");
             else require(result.bootstrap_path.empty() && result.errors.size() == 1 &&

@@ -12,35 +12,16 @@
 #  WAG_NO_EXTERNAL_DEPS
 # -----------------------------------------------------------------------------
 #
-# 作用：**完全不引用外部依赖**（SDL3 / LuaJIT）地构建本项目。
-#
-# 【为什么它是默认 ON —— 这是本阶段的关键】
-#   内核目前的代码里，对外部符号的引用**全部写在注释里**（见
-#   platform/window.cpp 与 script/state.cpp 的"待补 · 接线"段）。
-#   ⇒ 于是源码里没有任何一处需要 SDL3 或 lua 的头
-#   ⇒ 于是**关掉这个开关、不装任何依赖，本项目也能编译通过**
-#
-#   这与已定的目标一致：
-#     "只要求编译不报错（缺东西而非语法写错等），不要求能跑"
-#   ⇒ 所以第一轮的目标是：**把语法与类型问题清掉**，而不是"跑起来"。
-#
-# 【打开它意味着什么（打 ON 时）】
-#   · 不查找 SDL3，也不查找 lua 的头
-#   · 不定义任何"我们用了外部依赖"的宏
-#   · 若有某个源文件真的 #include 了 SDL3 或 lua，那一处会编译失败
-#     ⇒ 而这正是我们想要的失败：它说明有人接线了，却忘了打开依赖
-#
-# 【关掉它（-DWAG_NO_EXTERNAL_DEPS=OFF）意味着什么】
-#   · deps.cmake 会去找 SDL3 与 LuaJIT
-#   · 并定义 WAG_HAVE_SDL3 / WAG_HAVE_LUAJIT
-#   · 于是"接线"可以写成 #if WAG_HAVE_SDL3 … #endif
+# ON 供独立核心验例使用。显式构建 check_pool、hit_check、collide_check、
+# rng_contract 或 motion_update 时，无需 SDL3 和 LuaJIT。
+# 完整 LuaWAG 可执行文件使用 OFF，链接 SDL3、LuaJIT 和原生 OpenGL。
 #
 # 【本机已确认可用的依赖（写下来是为了可复现）】
 #   ucrt64/mingw-w64-ucrt-x86_64-sdl3     3.4.18-1
 #   ucrt64/mingw-w64-ucrt-x86_64-luajit   2.1.1788460057-2
 #   ⇒ 安装：pacman -S mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-luajit
 option(WAG_NO_EXTERNAL_DEPS
-    "完全不引用外部依赖地构建（内核阶段默认打开）"
+    "跳过 SDL3 和 LuaJIT 查找，用于独立核心验例"
     ON)
 
 # -----------------------------------------------------------------------------

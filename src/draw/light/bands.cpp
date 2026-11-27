@@ -14,6 +14,7 @@
 #include "draw/renderer.hpp"
 
 #include "draw/gl_api.hpp"
+#include "devtools/seam.hpp"
 #include "error/error.hpp"
 #include "log/log.hpp"
 
@@ -58,10 +59,11 @@ bool renderer::light_band_declare(const std::string& id, std::int64_t from,
     b.to = to;
     b.committed = false;
     bands_.emplace(id, b);
+    ++cycle_light_stats_.bands;
     return true;
 }
 
-bool renderer::light_commit(const std::string& id, std::string& err) {
+bool renderer::light_commit(const std::string& id, std::string& err, bool draws_allowed) {
     const auto it = bands_.find(id);
     if (it == bands_.end()) {
         err = "commit 的 band「" + id + "」没有声明";
@@ -81,18 +83,29 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
             rest.push_back(l);
         }
     }
+    if (!selected.empty() && !draws_allowed) {
+        err = "选中光源的 light.commit 只能在渲染相位调用";
+        return false;
+    }
     it->second.committed = true;
     ++frame_commits_;
+    ++cycle_light_stats_.commits;
     if (frame_commits_ > 8 && !warned_commits_) {
         warned_commits_ = true;
-        new_over_commits_ = true;
+        cycle_light_warnings_.commits = frame_commits_;
         log::warn("light", log::format("commit 次数超过 8",
                                "本帧 " + std::to_string(frame_commits_) + " 次"));
     }
     if (selected.empty()) {
+#if defined(WAG_DEVTOOLS_TRACE)
+        render_trace::count(render_trace::counter::empty_commits);
+#endif
         band_mask_active_ = false;
         return true;
     }
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::count(render_trace::counter::selected_commits);
+#endif
     bool has_self_only = false;
     for (const light::light& l : selected) {
         if (l.r == light::reach::self_only) {
@@ -107,15 +120,12 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
     }
     // 先把本带之前收集的场景几何发射出去（commit 是"带边界"）。
     sort_and_emit_draws_();
-    const std::uint32_t n = static_cast<std::uint32_t>(selected.size());
+    const auto n = static_cast<std::uint32_t>(selected.size());
     if (n > 256 && !warned_light_count_) {
         warned_light_count_ = true;
-        new_over_lights_ = true;
+        cycle_light_warnings_.lights = n;
         log::warn("light", log::format("光源数超过 256",
                                "本带 " + std::to_string(n) + " 盏（建议拆带）"));
-    }
-    if (n > frame_lights_max_) {
-        frame_lights_max_ = n;
     }
     lights_.swap(selected);
     render_light_pass_(); // 内部会清空 lights_
@@ -138,30 +148,32 @@ bool renderer::light_layer_in_band(std::int64_t layer) const {
 
 
 
-double renderer::light_fill_ratio_() const noexcept {
+double renderer::light_fill_ratio_(std::uint64_t fill_px) const noexcept {
     const double mw = static_cast<double>(
         (light_map_.w > 0) ? light_map_.w : ((fb_w_ / 2 > 0) ? (fb_w_ / 2) : 1));
     const double mh = static_cast<double>(
         (light_map_.h > 0) ? light_map_.h : ((fb_h_ / 2 > 0) ? (fb_h_ / 2) : 1));
-    return static_cast<double>(frame_fill_px_) / (mw * mh);
+    return static_cast<double>(fill_px) / (mw * mh);
+}
+
+renderer::light_stats_snapshot renderer::current_light_stats_() const noexcept {
+    light_stats_snapshot s = cycle_light_stats_;
+    s.occluders = static_cast<std::uint32_t>(occluder_count());
+    s.fill_ratio = light_fill_ratio_(s.fill_px);
+    s.over_lights = cycle_light_warnings_.lights != 0;
+    s.over_fill = cycle_light_warnings_.fill_ratio != 0.0;
+    s.over_commits = cycle_light_warnings_.commits != 0;
+    return s;
 }
 
 renderer::light_stats_snapshot renderer::take_light_stats() noexcept {
-    light_stats_snapshot s;
-    s.lights = frame_lights_max_;
-    s.occluders = static_cast<std::uint32_t>(occluder_count());
-    s.bands = static_cast<std::uint32_t>(bands_.size());
-    s.commits = frame_commits_;
-    s.fill_px = frame_fill_px_;
-    s.fill_ratio = light_fill_ratio_();
-    s.over_lights = new_over_lights_;
-    s.over_fill = new_over_fill_;
-    s.over_commits = new_over_commits_;
-    new_over_lights_ = false;
-    new_over_fill_ = false;
-    new_over_commits_ = false;
-    last_light_stats_ = s;
-    return s;
+    return take_light_stats_and_warnings_().first;
+}
+
+std::pair<renderer::light_stats_snapshot, renderer::light_budget_readings>
+renderer::take_light_stats_and_warnings_() noexcept {
+    last_light_stats_ = current_light_stats_();
+    return {last_light_stats_, std::exchange(cycle_light_warnings_, {})};
 }
 
 // =============================================================================
@@ -174,6 +186,9 @@ renderer::light_stats_snapshot renderer::take_light_stats() noexcept {
 // =============================================================================
 
 void renderer::render_band_mask_(std::int64_t from, std::int64_t to) {
+#if defined(WAG_DEVTOOLS_TRACE)
+    render_trace::count(render_trace::counter::mask_passes);
+#endif
     const int bw = light::map_width;
     const int bh = light::map_height;
     ensure_render_target_(band_mask_, bw, bh, false);

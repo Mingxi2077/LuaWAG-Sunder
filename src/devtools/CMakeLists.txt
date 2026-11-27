@@ -39,6 +39,13 @@ if(WAG_DEVTOOLS_TRACE)
     target_include_directories(wag_trace_probe PUBLIC
         ${CMAKE_SOURCE_DIR}/devtools/trace_probe)
     target_compile_definitions(wag_trace_probe PUBLIC WAG_TRACE=1)
+    # Long captures reserve their ring before the frame loop.
+    if(DEFINED WAG_TRACE_RECORDS)
+        if(NOT "${WAG_TRACE_RECORDS}" MATCHES "^[1-9][0-9]*$")
+            message(FATAL_ERROR "WAG_TRACE_RECORDS must be a positive integer")
+        endif()
+        target_compile_definitions(wag_trace_probe PRIVATE WAG_TRACE_RECORDS=${WAG_TRACE_RECORDS})
+    endif()
     target_link_libraries(wag_trace_probe PUBLIC wag_build_config)
 
     # PUBLIC：WAG_DEVTOOLS_TRACE 必须传到 wag_time（frame.cpp 要用），

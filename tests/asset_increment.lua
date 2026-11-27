@@ -3,8 +3,11 @@ local debug_dir = root .. "/debug/"
 local asset_dir = root .. "/published/"
 local generation = require("Project.asset_generation")
 local space, image, container, draw = wag.space, wag.image, wag.container, wag.draw
-local geometry, crop_rgb = assert(package.loadlib(root .. "/Luminosa/Project/input_batch_inject.dll",
+local windows = package.config:sub(1, 1) == "\\"
+local probe = windows and "input_batch_inject.dll" or "package_root_probe.so"
+local geometry, crop_rgb = assert(package.loadlib(root .. "/Luminosa/Project/" .. probe,
     "luaopen_display_contract_probe"))()
+local output_w, output_h = 640, 480
 
 -- The same sprite placement and frame indices are used by all generations.
 local sprites = {{"hero", 0, 32}, {"hero", 1, 96}, {"stripe", 0, 160}, {"sign", 0, 224}}
@@ -51,7 +54,13 @@ function GameInit()
     assert(package.loaded["Theme.late"] == nil, "late module already loaded during initialization")
     assert(container.count_live_all() == 0 and container.count_occupied_all() == 0,
         generation .. ": new generation did not receive empty pools")
-    space.set_window_size(640, 480)
+    if windows then
+        space.set_window_size(output_w, output_h)
+    else
+        -- An X11 resize can land between capture and readback. Keep the original output.
+        output_w, output_h = space.get_output_size()
+        assert(output_w > 0 and output_h > 0, "empty SDL output at startup")
+    end
     space.set_render_size(320, 240)
     space.set_viewport{render={l=0, b=0, w=320, h=240}, strategy="stretch"}
     space.set_present_mode("stretch")
@@ -106,19 +115,23 @@ local function read_pixels(stage)
         stage .. ": unexpected pool contents")
     for _, handle in ipairs(handles) do assert(container.alive(handle), stage .. ": dead sprite") end
     local g = geometry(true)
-    assert(g.pw == 640 and g.ph == 480, ("expected 640x480 output, got %dx%d"):format(g.pw, g.ph))
+    assert(g.pw == output_w and g.ph == output_h,
+        ("expected %dx%d output, got %dx%d"):format(output_w, output_h, g.pw, g.ph))
+    local pw, ph = 320 / g.pw, 240 / g.ph
+    local y = (math.floor(123.75 / ph) + 0.5) * ph
     local colors = {}
     -- Interior of each sprite, followed by the black gap to the right of the last one.
     for _, x in ipairs({36.25, 100.25, 164.25, 228.25, 236.25}) do
-        image.load_from_snapshot("asset-probe", x, 123.75, 0.5, 0.5)
+        local cx = (math.floor(x / pw) + 0.5) * pw
+        image.load_from_snapshot("asset-probe", cx, y, pw, ph)
         colors[#colors + 1] = ("%02x%02x%02x"):format(crop_rgb())
     end
     local value = table.concat(colors, " ")
     wag.log.info("asset-increment " .. stage .. " " .. value)
     -- Publish the receipt before the RGB marker; the host checks capture identity and frame order.
     write(stage .. ".capture.json", ('{"generation":"%s","late":"%s","capture_tick":%d,' ..
-        '"capture_render":%d,"read_tick":%d}\n'):format(
-        generation, late, captured.tick, captured.render, tick), "wb")
+        '"capture_render":%d,"read_tick":%d,"output":[%d,%d]}\n'):format(
+        generation, late, captured.tick, captured.render, tick, g.pw, g.ph), "wb")
     write("pixels.tmp", value .. "\n", "wb")
     assert(os.rename(debug_dir .. "pixels.tmp", debug_dir .. stage .. ".rgb"))
     captured = nil

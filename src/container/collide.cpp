@@ -12,6 +12,7 @@
 
 #include "container/collide.hpp"
 
+#include "devtools/seam.hpp"
 #include "error/error.hpp"
 
 #include <string>
@@ -30,6 +31,7 @@ void collision_world::rebuild_for_check_one() {
 }
 
 void collision_world::rebuild_(bool build_grid) {
+    WAG_SEAM_COLLISION(rebuild_begin, build_grid);
     items_.clear();
     pairs_.clear();
     pairs_valid_ = false;
@@ -62,16 +64,21 @@ void collision_world::rebuild_(bool build_grid) {
             }
         }
     }
+    WAG_SEAM_COLLISION(rebuild_end, items_.size());
+    WAG_SEAM_COLLISION(grid_entries, grid_.item_count());
 }
 
 void collision_world::check(std::uint8_t gA, std::uint8_t gB, report_fn fn,
                             void* user) {
  // 候选对与组别无关，同一 rebuild 的多个组对请求共享一份宽相结果。
     if (!pairs_valid_) {
+        WAG_SEAM_COLLISION(candidate_begin, 0);
         grid_.candidate_pairs(pairs_);
         pairs_valid_ = true;
+        WAG_SEAM_COLLISION(candidate_end, pairs_.size());
     }
 
+    WAG_SEAM_COLLISION(pair_begin, (std::uint32_t{gA} << 8) | gB);
     for (const auto& pr : pairs_) {
         const item_ref& A = items_[pr.first];
         const item_ref& B = items_[pr.second];
@@ -100,13 +107,16 @@ void collision_world::check(std::uint8_t gA, std::uint8_t gB, report_fn fn,
             fn(user, B.h, A.h);
         }
     }
+    WAG_SEAM_COLLISION(query_end, pairs_.size());
 }
 
 void collision_world::check_one(handle h, std::uint8_t gB, report_fn fn,
                                 void* user) {
+    WAG_SEAM_COLLISION(one_begin, gB);
     const container* c = pools_.try_get(h);
     if (c == nullptr) {
         // 登记时校验过来源，逻辑结束前可能已 kill 或 replace。
+        WAG_SEAM_COLLISION(query_end, 0);
         return;
     }
 
@@ -132,6 +142,7 @@ void collision_world::check_one(handle h, std::uint8_t gB, report_fn fn,
         }
         fn(user, h, item.h);
     }
+    WAG_SEAM_COLLISION(query_end, items_.size());
 }
 
 } // namespace wag::container

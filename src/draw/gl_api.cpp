@@ -75,6 +75,14 @@ struct entry {
 // -----------------------------------------------------------------------------
 
 const entry kEntries[] = {
+#if defined(WAG_DEVTOOLS_TRACE)
+    {"glGenQueries", reinterpret_cast<generic_fn*>(&gl_api::gen_queries)},
+    {"glDeleteQueries", reinterpret_cast<generic_fn*>(&gl_api::delete_queries)},
+    {"glQueryCounter", reinterpret_cast<generic_fn*>(&gl_api::query_counter)},
+    {"glGetQueryiv", reinterpret_cast<generic_fn*>(&gl_api::get_query_iv)},
+    {"glGetQueryObjectuiv", reinterpret_cast<generic_fn*>(&gl_api::get_query_object_uiv)},
+    {"glGetQueryObjectui64v", reinterpret_cast<generic_fn*>(&gl_api::get_query_object_ui64v)},
+#endif
     // ---- 顶点缓冲（5）----
     {"glGenBuffers", reinterpret_cast<generic_fn*>(&gl_api::gen_buffers)},
     {"glBindBuffer", reinterpret_cast<generic_fn*>(&gl_api::bind_buffer)},
@@ -280,5 +288,12 @@ wag::draw::gl_api::pfn_draw_elements wag::draw::gl_api::draw_elements = nullptr;
 wag::draw::gl_api::pfn_blend_func_separate wag::draw::gl_api::blend_func_separate = nullptr;
 wag::draw::gl_api::pfn_blend_equation_separate wag::draw::gl_api::blend_equation_separate = nullptr;
 bool gl_api::loaded_ = false;
+
+gl_api::pfn_gen_queries gl_api::gen_queries = nullptr;
+gl_api::pfn_delete_queries gl_api::delete_queries = nullptr;
+gl_api::pfn_query_counter gl_api::query_counter = nullptr;
+gl_api::pfn_get_query_iv gl_api::get_query_iv = nullptr;
+gl_api::pfn_get_query_object_uiv gl_api::get_query_object_uiv = nullptr;
+gl_api::pfn_get_query_object_ui64v gl_api::get_query_object_ui64v = nullptr;
 
 } // namespace wag::draw

@@ -1328,14 +1328,7 @@ void shutdown_sequence(engine& eng) {
     log::record("engine", "关闭序列：字体表已关闭");
  // 【仍待补】其它纹理、缓冲、着色器（图片族的释放与上下文同生共死）。
 
- // ---- 第 5 步：关闭子系统（逆着初始化顺序关）----
- // 渲染 → 音频 → 输入 → 窗口
- //
- // 【顺序的理由】渲染依赖窗口，所以它必须先于窗口关闭。
- // 而音频/输入不依赖渲染，所以它们的位置相对自由。
- //
- // 【音频线程的约束】它必须在引擎资源释放之前被停掉并 join。
- // 音频线程必须在引擎资源释放之前停掉。
+ // ---- 第 5 步：断开输入与窗口回调，停音频，再释放图形上下文和窗口 ----
 
  // 先断开输入接线：窗口此后不能再往 input 写（sink 生命周期）。
  // 【为什么放在 SDL_Quit 之前】SDL_Quit 不会替我们清这个裸指针；
@@ -1357,6 +1350,11 @@ void shutdown_sequence(engine& eng) {
  // 而我们的流必须先被显式销毁：先停线程再释放资源。
     eng.audio().shutdown();
 
+#if defined(WAG_DEVTOOLS_TRACE)
+    draw::render_trace::shutdown();
+#endif
+    eng.renderer().destroy_context();
+    eng.window().destroy();
     SDL_Quit();
     log::record("engine", "关闭序列：SDL 已关闭");
 #endif

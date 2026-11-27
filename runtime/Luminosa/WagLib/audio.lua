@@ -46,10 +46,10 @@ local function base_dir()
     if dir_override == nil then
         return resolve.luminosa_dir() .. "/Project/audio"
     end
-    -- 绝对路径：`/…`（POSIX）或 `C:/…` / `C:\…`（Windows）
-    if dir_override:sub(1, 1) == "/"
-        or dir_override:sub(1, 1) == "\\"
-        or dir_override:match("^%a:[/\\]") then
+    -- POSIX 允许反斜杠、冒号出现在普通文件名中。
+    local first = dir_override:sub(1, 1)
+    local windows = package.config:sub(1, 1) == "\\"
+    if first == "/" or (windows and (first == "\\" or dir_override:match("^%a:[/\\]"))) then
         return dir_override
     end
     return resolve.install_root() .. "/" .. dir_override

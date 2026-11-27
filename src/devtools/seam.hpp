@@ -12,9 +12,8 @@
 //
 //  【接缝范围（刻意不越界）】
 //      接：12 个阶段的**边界**、present 之前的那一瞬。
-//      不接：阶段内部（例如阶段 6 的碰撞派发位置将来可能变）。
-//      理由：边界是规格（"阶段的执行顺序就是内核的规格"），内部还不是。
-//      热重载计时用独立 tag，不扩充帧阶段。
+//      固定阶段顺序属于帧线契约。热重载和渲染内部的诊断分项使用独立 tag，
+//      可随实现演进，不扩充帧阶段。
 //
 //  【WAG_SEAM_ENTER 的参数是阶段名（裸 token）】
 //      例：WAG_SEAM_ENTER(frame_begin)  ⇒  ::wag::trace::stage::frame_begin
@@ -27,6 +26,7 @@
 
 #if defined(WAG_DEVTOOLS_TRACE)
 #    include <trace.hpp> // 来自 devtools/trace_probe（include 路径由 CMake 在开启时提供）
+#    include "draw/render_trace.hpp"
 
 namespace wag::devtools::reload_tag {
 // Stable CSV a values. Payload and image counters are resource events.
@@ -57,6 +57,26 @@ enum : std::uint32_t {
     image_texture_delete = 3025,
 };
 } // namespace wag::devtools::reload_tag
+
+namespace wag::devtools::collision_tag {
+// CSV event/collide in main_logic. Large counts use a high word immediately
+// before their low word. The common one-word case needs one ring write.
+enum tag : std::uint32_t {
+    cycle = 5000, main_begin = 5001, pause_begin = 5002, finish = 5003,
+    rebuild_begin = 5010, rebuild_end = 5011, grid_entries = 5012,
+    candidate_begin = 5020, candidate_end = 5021,
+    pair_begin = 5030, one_begin = 5031, query_end = 5032,
+    callback_begin = 5040, callback_end = 5041,
+};
+
+inline void record(tag id, std::uint64_t value) {
+    const auto high = static_cast<std::uint32_t>(value >> 32);
+    if (high != 0) {
+        trace::event(trace::domain::collide, id + 100u, high);
+    }
+    trace::event(trace::domain::collide, id, static_cast<std::uint32_t>(value));
+}
+} // namespace wag::devtools::collision_tag
 #endif
 
 // ---- 阶段边界（trace）-------------------------------------------------------
@@ -65,11 +85,14 @@ enum : std::uint32_t {
 #    define WAG_SEAM_EXIT(s)        ::wag::trace::exit(::wag::trace::stage::s)
 #    define WAG_SEAM_EVENT(d, a, b) ::wag::trace::event(::wag::trace::domain::d, a, b)
 #    define WAG_SEAM_MARK(x)        ::wag::trace::mark(x)
+#    define WAG_SEAM_COLLISION(id, value) \
+        ::wag::devtools::collision_tag::record(::wag::devtools::collision_tag::id, value)
 #else
 #    define WAG_SEAM_ENTER(s)       ((void)0)
 #    define WAG_SEAM_EXIT(s)        ((void)0)
 #    define WAG_SEAM_EVENT(d, a, b) ((void)0)
 #    define WAG_SEAM_MARK(x)        ((void)0)
+#    define WAG_SEAM_COLLISION(id, value) ((void)0)
 #endif
 // 注意：WAG_SEAM_SET_FRAME 不在这一组里 —— 它必须同时服务 probe（帧计数），
 //   所以定义在下面"两个工具共用"的那一段。分开放会重定义（踩过）。

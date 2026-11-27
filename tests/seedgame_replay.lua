@@ -98,7 +98,7 @@ local source = {
 local function observe()
     local p, radial, aimed = M.player, M.bosses[1], M.bosses[2]
     return {
-        mode = M.mode, engine = wag.engine.get_state(), cursor = replay.index,
+        mode = M.mode, engine = wag.engine.get_state(), cursor = replay.index, rows = #replay.frames,
         world = {
             time = M.time, x = p.x, y = p.y, vx = p.vx, vy = p.vy,
             score = M.score, score_timer = M.score_timer, deaths = M.deaths,
@@ -133,6 +133,8 @@ end
 
 local function check_playback_step(round, number, recorded)
     local label = "playback step " .. number
+    expect_state(label .. " after Ext", round.ext, "replay", "normal", number)
+    expect_state(label .. " after Main", round.main, "replay", "normal", number + 1)
     expect_state(label, round.settled, "replay", "normal", number + 1)
     same_world(label, round.settled, recorded[number])
 end
@@ -194,15 +196,34 @@ local function run()
 
     local recorded = {}
     for number, keys in ipairs(controls) do
+        if number == 2 then wag.engine.pause() end
         local round = tick(keys)
         local label = "record step " .. number
-        expect_state(label, round.settled, "play", "normal", 1)
+        expect_state(label, round.ext, "play", "normal", 1)
+        assert(round.ext.rows == number - 1 and round.main.rows == number,
+            label .. " must append its row in Main")
+        same_world(label .. " after Ext", round.ext, recorded[number - 1] or started.settled)
+        expect_state(label, round.settled, "play", number == 2 and "paused" or "normal", 1)
         assert(#replay.frames == number, label .. " did not append exactly one row")
         assert(round.dtg == 1 / 60 and math.abs(round.settled.world.time - number / 60) < 1e-12,
             label .. " used a different step duration")
         local want_x = -880 + position_steps[number] * 430 / 60
         assert(math.abs(round.settled.world.x - want_x) < 1e-9, label .. " moved out of order")
         recorded[number] = round.settled
+        if number == 2 then
+            -- An external user pause leaves the project in play. Resume also applies at frame end.
+            for _, state_after in ipairs({ "paused", "normal" }) do
+                if state_after == "normal" then wag.engine.resume() end
+                local held = tick(live)
+                assert(not held.main, "external pause dispatched Main")
+                expect_state("external pause branch", assert(held.pause), "play", "paused", 1)
+                expect_state("external pause settled", held.settled, "play", state_after, 1)
+                assert(#replay.frames == number, string.format(
+                    "external pause recorded %d rows, expected %d (world time %.9f)",
+                    #replay.frames, number, held.settled.world.time))
+                same_world("external pause", held.settled, recorded[number])
+            end
+        end
     end
     local last = #recorded
     pause_at("pause", 1, recorded[last])
@@ -252,6 +273,7 @@ local function run()
 end
 
 local init, ext, paused, draw_pause = GameInit, ExtFrameFunc, PauseFrameFunc, PauseRenderFunc
+local main = MainFrameFunc
 function PauseRenderFunc(info)
     local mode = M.mode
     draw_pause(info)
@@ -292,4 +314,9 @@ function PauseFrameFunc(info)
     if done then return end
     paused(info)
     previous.pause = observe()
+end
+
+function MainFrameFunc(info)
+    main(info)
+    if not done then previous.main = observe() end
 end

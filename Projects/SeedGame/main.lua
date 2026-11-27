@@ -27,7 +27,7 @@ local function open_pause()
     end
     M.mode = "pause"
     M.pause_index = 1
-    menu.goto("seedgame:pause")
+    menu["goto"]("seedgame:pause")
     wag.draw.capture_snapshot()
     M.pause_pending = true
     M.pause_ignore = true
@@ -38,7 +38,7 @@ end
 -- 从普通暂停恢复游玩。
 local function resume_game()
     M.mode = "play"
-    menu.goto("seedgame:play")
+    menu["goto"]("seedgame:play")
     M.pause_pending = false
     M.pause_ignore = false
     wag.engine.resume()
@@ -53,7 +53,7 @@ local function return_menu()
     M.pause_pending = false
     M.pause_ignore = false
     M.pause_image = nil
-    menu.goto("seedgame:menu")
+    menu["goto"]("seedgame:menu")
     game.clear()
     if was_paused then
         wag.engine.resume()
@@ -74,7 +74,7 @@ local function open_replay_pause()
     end
     M.mode = "replay_pause"
     M.pause_index = 1
-    menu.goto("seedgame:replay_pause")
+    menu["goto"]("seedgame:replay_pause")
     wag.draw.capture_snapshot()
     M.pause_pending = true
     M.pause_ignore = true
@@ -85,7 +85,7 @@ end
 -- 从回放暂停继续播放。
 local function resume_replay()
     M.mode = "replay"
-    menu.goto("seedgame:replay")
+    menu["goto"]("seedgame:replay")
     M.pause_pending = false
     M.pause_ignore = false
     wag.engine.resume()
@@ -107,7 +107,7 @@ local function start_replay()
     end
     M.mode = "replay"
     M.fps = 60.0
-    menu.goto("seedgame:replay")
+    menu["goto"]("seedgame:replay")
     wag.log.info("seedgame", "replay started")
 end
 
@@ -135,7 +135,7 @@ local function jump_to_node(id)
             game.start()
             M.mode = "play"
             M.fps = 60.0
-            menu.goto("seedgame:play")
+            menu["goto"]("seedgame:play")
         elseif M.mode == "pause" then
             resume_game()
         elseif M.mode == "replay" then
@@ -183,11 +183,12 @@ local function publish_node()
 end
 -- 引擎初始化回调：加载资源、绑定输入、进入主菜单。
 function GameInit()
-    M.bg = shader.load("seed_bg", GAME_DIR .. "/shaders/bg.glsl")
-    M.map = shader.load("seed_map", GAME_DIR .. "/shaders/map.glsl")
-    M.circle = shader.load("seed_circle", GAME_DIR .. "/shaders/circle.glsl")
-    M.glow = shader.load("seed_glow", GAME_DIR .. "/shaders/glow.glsl")
-    M.rect = shader.load("seed_rect", GAME_DIR .. "/shaders/ui_rect.glsl")
+    local project_dir = resolve.install_root() .. "/" .. GAME_DIR
+    M.bg = shader.load("seed_bg", project_dir .. "/shaders/bg.glsl")
+    M.map = shader.load("seed_map", project_dir .. "/shaders/map.glsl")
+    M.circle = shader.load("seed_circle", project_dir .. "/shaders/circle.glsl")
+    M.glow = shader.load("seed_glow", project_dir .. "/shaders/glow.glsl")
+    M.rect = shader.load("seed_rect", project_dir .. "/shaders/ui_rect.glsl")
 
     audio.set_dir(GAME_DIR .. "/audio")
     local game_music = audio.load("game.ogg")
@@ -201,7 +202,7 @@ function GameInit()
     wag.time.set_target_fps(60)
     M.target_fps = 60
 
-    local font_path = resolve.luminosa_dir() .. "/" .. PREFIX:gsub("%.", "/") .. "/江西拙楷2.0.ttf"
+    local font_path = project_dir .. "/江西拙楷2.0.ttf"
     font.load(S.UI_FONT, font_path, 30)
     font.load(S.MENU_FONT, font_path, 40)
     font.load(S.TITLE_FONT, font_path, 64)
@@ -221,8 +222,21 @@ function GameInit()
     wag.log.info("seedgame", "地图/玩家/BOSS/弹幕/菜单原型已装载")
 end
 
--- 每逻辑帧回调：状态机与游戏推进。
-function ExtFrameFunc(info)
+local function update_main_menu()
+    local action = menu.update_main()
+    if action == "start" then
+        game.start()
+        M.mode = "play"
+        M.fps = 60.0
+    elseif action == "replay" then
+        start_replay()
+    elseif action == "quit" then
+        wag.engine.exit()
+    end
+end
+
+-- 控制台和暂停快捷键在世界更新之前处理。
+function ExtFrameFunc()
     if not M.ready then
         return
     end
@@ -239,50 +253,33 @@ function ExtFrameFunc(info)
         return
     end
 
-    if M.mode == "menu" then
-        local action = menu.update_main()
-        if action == "start" then
-            game.start()
-            M.mode = "play"
-            M.fps = 60.0
-        elseif action == "replay" then
-            start_replay()
-        elseif action == "quit" then
-            wag.engine.exit()
+    if wag.engine.get_state() == "normal" and input.press("seed_pause") then
+        if M.mode == "play" then
+            open_pause()
+        elseif M.mode == "replay" then
+            open_replay_pause()
         end
+    end
+end
+
+function MainFrameFunc(info)
+    if not M.ready then return end
+    if M.mode == "menu" then
+        -- 菜单确认占用本轮；控制台已在 Ext 切到 play/replay，可以在本轮走第一步。
+        update_main_menu()
         return
     end
-
     local dt = (type(info) == "table") and tonumber(info.dtg) or (1.0 / 60.0)
-
     if M.mode == "replay" then
-        -- 恢复请求在帧末生效，等引擎恢复运行后再取下一条输入。
-        if wag.engine.get_state() ~= "normal" then
-            return
-        end
-        if input.press("seed_pause") then
-            open_replay_pause()
-            return
-        end
         local controls = replay.next_controls()
         if controls == nil then
             finish_replay()
             return
         end
         game.update(dt, controls)
-        return
+    elseif M.mode == "play" then
+        game.update(dt, read_controls())
     end
-
-    if M.mode ~= "play" then
-        return
-    end
-
-    if input.press("seed_pause") then
-        open_pause()
-        return
-    end
-
-    game.update(dt, read_controls())
 end
 
 -- 每渲染帧回调：按当前状态绘制。
@@ -301,6 +298,10 @@ end
 
 -- 引擎暂停帧回调：处理暂停菜单输入。
 function PauseFrameFunc(info)
+    if M.mode == "menu" and M.ready then
+        update_main_menu()
+        return
+    end
     if M.mode ~= "pause" and M.mode ~= "replay_pause" then
         return
     end
@@ -382,7 +383,7 @@ function FocusLoseFunc(info)
     if M.mode == "replay" then
         M.mode = "replay_pause"
         M.pause_index = 1
-        menu.goto("seedgame:replay_pause")
+        menu["goto"]("seedgame:replay_pause")
         wag.draw.capture_snapshot()
         M.pause_pending = true
         M.pause_ignore = false
@@ -393,7 +394,7 @@ function FocusLoseFunc(info)
     end
     M.mode = "pause"
     M.pause_index = 1
-    menu.goto("seedgame:pause")
+    menu["goto"]("seedgame:pause")
     wag.draw.capture_snapshot()
     M.pause_pending = true
     M.pause_ignore = false

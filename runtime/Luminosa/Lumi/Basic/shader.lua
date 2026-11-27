@@ -37,7 +37,7 @@ M.layer = {
 
 --- 加载一份片元着色器（顶点着色器由引擎内嵌）。
 --- @param name string 逻辑名（卸载用；同名会覆盖）
---- @param path string 相对安装根的路径（§3.2：引擎不解析路径）
+--- @param path string 文件路径；相对路径从进程当前工作目录读取。包内文件用 resolve.luminosa_dir() 拼绝对路径。
 --- @return integer 有效句柄；失败即 L3（槽满/读不到/编译失败）。
 ---   0 只会出现在"未接 SDL"的构建里，正常构建不会用 0 表示失败。
 function M.load(name, path)

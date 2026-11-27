@@ -1,4 +1,4 @@
-"""Windows Release acceptance for the BMP frame table's live consumer."""
+"""Windows and Linux Release acceptance for the BMP frame table's live consumer."""
 
 import argparse
 from contextlib import contextmanager
@@ -20,6 +20,9 @@ INITIAL = "ff0000 0000ff 00ff00 ffffff 000000"
 UPDATED = {1: "ff0000 ffff00 ff0000 ffffff 000000",
            2: "00ffff ff00ff 00ff00 ffffff 000000"}
 TRACE_CSV = "debug/asset-increment-trace.csv"
+WINDOWS = os.name == "nt"
+ENGINE = "LuaWAG.exe" if WINDOWS else "LuaWAG"
+PROBE = "input_batch_inject.dll" if WINDOWS else "package_root_probe.so"
 
 
 def expect(label, actual, expected):
@@ -42,8 +45,8 @@ def write_inputs(work, revision=0):
     (work / "input.json").write_text(json.dumps(spec), encoding="utf-8")
 
 
-def build(package, work, output, built, reused, decoded):
-    run = subprocess.run([sys.executable, str(TOOL), "--sdl3", str(package / "SDL3.dll"),
+def build(sdl, work, output, built, reused, decoded):
+    run = subprocess.run([sys.executable, str(TOOL), "--sdl3", str(sdl),
                           str(work / "input.json"), str(output)],
                          capture_output=True, text=True, timeout=15)
     if run.returncode:
@@ -57,12 +60,12 @@ def stage_package(package, probe, root, generation):
     project.mkdir(parents=True)
     (root / "debug").mkdir()
     (root / "debug" / "finalizers.txt").write_text("", encoding="ascii")
-    shutil.copy2(package / "LuaWAG.exe", root)
-    for dll in package.glob("*.dll"):
-        shutil.copy2(dll, root)
+    shutil.copy2(package / ENGINE, root)
+    for library in package.glob("*.dll" if WINDOWS else "*.so*"):
+        shutil.copy2(library, root)
     for directory in ("WagLib", "Lumi/Basic"):
         shutil.copytree(package / "Luminosa" / directory, root / "Luminosa" / directory)
-    shutil.copy2(probe, project / "input_batch_inject.dll")
+    shutil.copy2(probe, project / PROBE)
     shutil.copy2(Path(__file__).with_name("asset_increment.lua"), project / "main.lua")
     write_generation(root, generation)
 
@@ -80,9 +83,9 @@ def write_generation(root, generation, broken=False):
 @contextmanager
 def engine(root, trace=False):
     env = dict(os.environ, WAG_TRACE_CSV=TRACE_CSV) if trace else None
-    process = subprocess.Popen([str(root / "LuaWAG.exe"), "--non-interactive", "--no-focus-pause",
+    process = subprocess.Popen([str(root / ENGINE), "--non-interactive", "--no-focus-pause",
                                 "--control=debug"], cwd=root, env=env,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
+                               creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
     try:
         yield process
         expect(f"{root.name} engine exit", process.wait(timeout=15), 0)
@@ -111,7 +114,7 @@ def finalizers(root, generations):
     expect(f"{root.name} finalizer entries and native spawns", actual, expected)
 
 
-def pixels(root, process, stage, expected):
+def pixels(root, process, stage, expected, output=None):
     path = root / "debug" / f"{stage}.rgb"
     deadline = time.monotonic() + 15
     # Lua renames a closed file, so the runner never observes a partial sample.
@@ -124,6 +127,8 @@ def pixels(root, process, stage, expected):
     rgb = path.read_bytes().strip().decode("ascii")
     expect(f"{stage} output RGB", rgb, expected)
     receipt = json.loads((root / "debug" / f"{stage}.capture.json").read_text(encoding="ascii"))
+    if output is not None:
+        expect(f"{stage} output size vs initial", receipt["output"], output)
     expect(f"{stage} capture generation", receipt["generation"], "initial" if stage == "rejected" else stage)
     expect(f"{stage} late candidate", receipt["late"], receipt["generation"])
     for key in ("capture_tick", "capture_render", "read_tick"):
@@ -139,7 +144,7 @@ def pixels(root, process, stage, expected):
     if stage in ("initial", "rejected", "g1"):
         finalizers(root, ["initial"] if stage == "g1" else [])
     print(f"PASS {stage}: {rgb}; capture={receipt}", flush=True)
-    return rgb
+    return rgb, receipt["output"]
 
 
 def reload_status(root, phase, reload_id, old_usable, total_errors):
@@ -151,14 +156,14 @@ def reload_status(root, phase, reload_id, old_usable, total_errors):
     return status
 
 
-def increment(package, work, live, revision):
+def increment(sdl, work, live, revision):
     write_inputs(work, revision)
-    build(package, work, live, ["hero", "stripe"], ["sign"], 1)
-    build(package, work, live, [], ["hero", "sign", "stripe"], 0)
+    build(sdl, work, live, ["hero", "stripe"], ["sign"], 1)
+    build(sdl, work, live, [], ["hero", "sign", "stripe"], 0)
 
 
-def full_rebuild(package, work, live, cold):
-    build(package, work, cold, ["hero", "sign", "stripe"], [], 2)
+def full_rebuild(sdl, work, live, cold):
+    build(sdl, work, cold, ["hero", "sign", "stripe"], [], 2)
     # The incremental store also retains old objects. Compare only the cold build's live files.
     for path in cold.rglob("*"):
         if path.is_file():
@@ -256,7 +261,7 @@ def validate_trace(root, reloads):
           f"image ownership={json.dumps(ownership, sort_keys=True)}", flush=True)
 
 
-def acceptance(package, probe, work, build_only, trace=False):
+def acceptance(package, sdl, probe, work, build_only, trace=False):
     live = work / "same-process"
     cold = {revision: work / f"cold-g{revision}" for revision in (1, 2)}
     if not build_only:
@@ -265,45 +270,45 @@ def acceptance(package, probe, work, build_only, trace=False):
             stage_package(package, probe, root, f"cold-g{revision}")
     write_inputs(work)
     live_assets = live / "published"
-    build(package, work, live_assets, ["hero", "sign", "stripe"], [], 2)
+    build(sdl, work, live_assets, ["hero", "sign", "stripe"], [], 2)
     if build_only:
         for revision, root in cold.items():
-            increment(package, work, live_assets, revision)
-            full_rebuild(package, work, live_assets, root / "published")
+            increment(sdl, work, live_assets, revision)
+            full_rebuild(sdl, work, live_assets, root / "published")
         print("PASS build-only: initial, G1/G2 increments, noops and cold-full artifacts (no engine launched)")
         return
 
     with engine(live, trace) as process:
-        initial = pixels(live, process, "initial", INITIAL)
-        increment(package, work, live_assets, 1)
+        initial, output = pixels(live, process, "initial", INITIAL)
+        increment(sdl, work, live_assets, 1)
         write_generation(live, "g1", broken=True)
         (live / "debug" / "reject.ready").touch()
-        pixels(live, process, "rejected", initial)
+        pixels(live, process, "rejected", initial, output)
         rejected = reload_status(live, "rejected", 1, True, 1)
         expect("rejected script", rejected["errors"][0]["path"], "Project/asset_generation.lua")
         if "unexpected symbol near '@'" not in rejected["errors"][0]["message"]:
             raise AssertionError(f"expected injected syntax error, got {rejected['errors']!r}")
         write_generation(live, "g1")
         (live / "debug" / "fix.ready").touch()
-        pixels(live, process, "g1", UPDATED[1])
+        pixels(live, process, "g1", UPDATED[1], output)
         committed = reload_status(live, "committed", 2, False, 0)
         expect("reload session after fix", committed["session"], rejected["session"])
         # Freeze G1's full-build reference before changing the source for G2.
-        full_rebuild(package, work, live_assets, cold[1] / "published")
-        increment(package, work, live_assets, 2)
+        full_rebuild(sdl, work, live_assets, cold[1] / "published")
+        increment(sdl, work, live_assets, 2)
         write_generation(live, "g2")
         (live / "debug" / "second.ready").touch()
-        pixels(live, process, "g2", UPDATED[2])
+        pixels(live, process, "g2", UPDATED[2], output)
         second = reload_status(live, "committed", 3, False, 0)
         expect("reload session after second commit", second["session"], rejected["session"])
     finalizers(live, ["initial", "g1", "g2"])
     if trace:
         validate_trace(live, reloads=True)
 
-    full_rebuild(package, work, live_assets, cold[2] / "published")
+    full_rebuild(sdl, work, live_assets, cold[2] / "published")
     for revision, root in cold.items():
         with engine(root, trace) as process:
-            pixels(root, process, f"cold-g{revision}", UPDATED[revision])
+            pixels(root, process, f"cold-g{revision}", UPDATED[revision], output)
         finalizers(root, [f"cold-g{revision}"])
         if trace:
             validate_trace(root, reloads=False)
@@ -313,17 +318,26 @@ def acceptance(package, probe, work, build_only, trace=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package-dir", type=Path, required=True, help="Windows Release package directory")
-    parser.add_argument("--probe-dll", type=Path, help="existing Release input_batch_inject.dll")
+    parser.add_argument("--package-dir", type=Path, required=True, help="Release package directory")
+    parser.add_argument("--sdl3", type=Path, required=not WINDOWS,
+                        help="engine SDL3 shared library (Windows default: package SDL3.dll)")
+    parser.add_argument("--probe", "--probe-dll", type=Path,
+                        help="readback module (Linux default: build/tests/package_root_probe.so; "
+                             "Windows: input_batch_inject.dll)")
     parser.add_argument("--build-only", action="store_true", help="verify builds without launching the engine")
     parser.add_argument("--trace", action="store_true", help="validate runtime image counts in a trace-enabled package")
     args = parser.parse_args()
     if args.trace and args.build_only:
         parser.error("--trace requires live acceptance, not --build-only")
-    if not args.build_only and (args.probe_dll is None or not args.probe_dll.is_file()):
-        parser.error("live acceptance requires --probe-dll pointing to input_batch_inject.dll")
+    package = args.package_dir.resolve()
+    probe = args.probe
+    if not WINDOWS and probe is None:
+        probe = package.parent.parent / "tests" / PROBE
+    if not args.build_only and (probe is None or not probe.is_file()):
+        parser.error(f"live acceptance requires a compiled readback module; check --probe ({probe})")
+    sdl = args.sdl3 or package / "SDL3.dll"
     with tempfile.TemporaryDirectory(prefix="luawag-asset-increment-") as directory:
-        acceptance(args.package_dir.resolve(), args.probe_dll, Path(directory), args.build_only, args.trace)
+        acceptance(package, sdl.resolve(), probe, Path(directory), args.build_only, args.trace)
 
 
 if __name__ == "__main__":

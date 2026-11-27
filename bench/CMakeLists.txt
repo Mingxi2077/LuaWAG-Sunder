@@ -27,7 +27,13 @@ target_link_libraries(hit_check PRIVATE wag_container wag_build_config)
 add_executable(collide_check collide_check.cpp)
 target_link_libraries(collide_check PRIVATE wag_container wag_build_config)
 
+add_executable(bounds_partition_check bounds_partition_check.cpp)
+target_link_libraries(bounds_partition_check PRIVATE wag_container wag_build_config)
+
+add_executable(bounds_partition_bench bounds_partition_bench.cpp)
+target_link_libraries(bounds_partition_bench PRIVATE wag_container wag_build_config)
+
 add_executable(rng_contract ../tests/rng_contract.cpp)
 target_link_libraries(rng_contract PRIVATE wag_rng wag_build_config)
-set_target_properties(hit_check collide_check rng_contract PROPERTIES
+set_target_properties(hit_check collide_check bounds_partition_check bounds_partition_bench rng_contract PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")

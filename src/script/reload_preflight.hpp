@@ -46,6 +46,9 @@ struct preflight_result {
     std::string physical_root_key;
     std::set<std::string, std::less<>> case_sensitive_root_parents;
     std::set<std::string, std::less<>> case_sensitive_dirs;
+#ifndef _WIN32
+    std::set<std::string, std::less<>> captured_dirs;
+#endif
 };
 
 /// 预检 `<install_root>/Luminosa` 下的全部 .lua。

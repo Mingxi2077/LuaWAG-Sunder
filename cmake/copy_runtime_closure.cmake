@@ -17,7 +17,7 @@
 #
 #  【规则】
 #      · 递归解析 exe 的依赖；
-#      · 排除 Windows/Program Files 下的系统 DLL；
+#      · 按实际系统路径排除 Windows 提供的 DLL；
 #      · 排除 api-ms-win-* / ext-ms-* API set；
 #      · 其余按文件名复制到 exe 旁边。
 #
@@ -34,28 +34,51 @@ if(NOT EXISTS "${WAG_EXE}")
     message(FATAL_ERROR "copy_runtime_closure: exe 不存在：${WAG_EXE}")
 endif()
 
+# 有些 MinGW objdump 不能打开含中文的绝对参数。在 exe 所在目录从
+# ./文件名解析，使 CMake 传给工具的包内依赖路径也保持相对形式。
+get_filename_component(_exe_dir "${WAG_EXE}" DIRECTORY)
+if(IS_ABSOLUTE "${WAG_EXE}" AND _exe_dir MATCHES "[^ -~]")
+    get_filename_component(_exe_name "${WAG_EXE}" NAME)
+    set(_tool_args)
+    foreach(_dir IN ITEMS WAG_APP_DIR WAG_DEST_DIR WAG_MINGW_BIN)
+        if(${_dir})
+            get_filename_component(${_dir} "${${_dir}}" ABSOLUTE)
+        endif()
+    endforeach()
+    foreach(_var IN ITEMS CMAKE_OBJDUMP CMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM
+                          CMAKE_GET_RUNTIME_DEPENDENCIES_TOOL CMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND)
+        if(DEFINED ${_var})
+            list(APPEND _tool_args "-D${_var}=${${_var}}")
+        endif()
+    endforeach()
+    execute_process(COMMAND "${CMAKE_COMMAND}" ${_tool_args} "-DWAG_EXE=./${_exe_name}"
+        "-DWAG_APP_DIR=${WAG_APP_DIR}" "-DWAG_DEST_DIR=${WAG_DEST_DIR}"
+        "-DWAG_MINGW_BIN=${WAG_MINGW_BIN}" -P "${CMAKE_CURRENT_LIST_FILE}"
+        WORKING_DIRECTORY "${_exe_dir}" COMMAND_ERROR_IS_FATAL ANY)
+    return()
+endif()
+
 set(_search_dirs "${WAG_APP_DIR}" "${WAG_MINGW_BIN}")
 
+# 按系统文件的真实身份排除；工程可以位于任意同名目录或 Program Files 下。
+file(TO_CMAKE_PATH "$ENV{SystemRoot}" _system_root)
+file(GLOB _system_dlls "${_system_root}/System32/*.dll" "${_system_root}/*.dll")
+string(TOLOWER "${_system_root}" _system_root)
 file(GET_RUNTIME_DEPENDENCIES
     EXECUTABLES "${WAG_EXE}"
     DIRECTORIES ${_search_dirs}
     RESOLVED_DEPENDENCIES_VAR _resolved
     UNRESOLVED_DEPENDENCIES_VAR _unresolved
     PRE_EXCLUDE_REGEXES "api-ms-win-.*" "ext-ms-.*"
-    POST_EXCLUDE_REGEXES
-        ".*[/\\\\][Ww]indows[/\\\\].*"
-        ".*[/\\\\][Pp]rogram Files[/\\\\].*"
-        ".*[/\\\\][Pp]rogram Files \\(x86\\)[/\\\\].*"
+    POST_EXCLUDE_FILES ${_system_dlls}
 )
 
 foreach(_dep IN LISTS _resolved)
     file(TO_CMAKE_PATH "${_dep}" _dep_path)
+    # 系统清单还可能把依赖解析到 WinSxS 等子目录。
     string(TOLOWER "${_dep_path}" _dep_lower)
-
-    # 系统目录不随包分发。
-    if(_dep_lower MATCHES "^[a-z]:/windows/" OR
-       _dep_lower MATCHES "^[a-z]:/program files/" OR
-       _dep_lower MATCHES "^[a-z]:/program files \\(x86\\)/")
+    cmake_path(IS_PREFIX _system_root "${_dep_lower}" NORMALIZE _system_file)
+    if(_system_file)
         continue()
     endif()
 

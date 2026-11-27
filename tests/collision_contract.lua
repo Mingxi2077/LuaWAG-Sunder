@@ -1,11 +1,12 @@
 local objects = require("Lumi.Basic.object")
 local container = wag.container
 local cases = {}
-local first_frame_callbacks = 16 -- 12 geometry queries and 4 lifecycle queries
+local first_frame_callbacks = 21 -- 12 geometry, 4 lifecycle and 5 callback-mutation queries
 local round, callbacks, failures = 0, 0, 0
 local phase
-local moving_group, target_group = 7, 8
+local moving_group, target_group, far_group = 7, 8, 11
 local killed, replaced, replacement, moving, target, saved_hits
+local far_point
 
 local function mark(name, ok)
     if not ok then failures = failures + 1 end
@@ -107,6 +108,7 @@ function GameInit()
     replaced = point(128, 6)
     moving = point(256, moving_group)
     target = point(128, target_group)
+    far_point = point(224, far_group) -- cell 7; the target starts in cell 4 (cell size 32).
 end
 
 local function register_geometry()
@@ -134,12 +136,30 @@ function ExtFrameFunc()
         wag.collide.check(moving_group, target_group, function(hits)
             saved_hits = hits
             report("logic-read", moving, target, hits)
+            -- Implementation regression only: these probes use the current request order.
+            container.write(far_point, { x = 128 })
+            container.set_hit(moving, { kind = "point" }) -- x=127; only the old rect reaches x=128.
         end)
         wag.collide.check_one(killed, target_group, function(hits)
             report_empty("stale-kill-empty", hits)
         end)
         wag.collide.check_one(replaced, target_group, function(hits)
             report_empty("stale-replace-empty", hits)
+        end)
+        wag.collide.check(far_group, target_group, function(hits)
+            report_empty("impl-move-cached-pair", hits)
+        end)
+        wag.collide.check_one(far_point, target_group, function(hits)
+            report("impl-move-one", far_point, target, hits)
+        end)
+        wag.collide.check(target_group, moving_group, function(hits)
+            report("impl-shape-cached-pair", target, moving, hits)
+        end)
+        wag.collide.check_one(moving, target_group, function(hits)
+            report_empty("impl-shape-current-source", hits)
+        end)
+        wag.collide.check_one(target, moving_group, function(hits)
+            report("impl-shape-cached-target", target, moving, hits)
         end)
     elseif round == 2 then
         wag.collide.check_one(replacement, target_group, function(hits)

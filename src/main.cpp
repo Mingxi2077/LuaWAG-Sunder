@@ -28,7 +28,9 @@
 #include "script/hook.hpp"
 #include "time/frame.hpp"
 
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 // 【为什么本文件不包含任何 Lua 头】
@@ -72,9 +74,8 @@ void call_exit_hook_before_terminate() noexcept {
 //      C++ 侧不参与。
 //
 //  【exe 所在目录的实现状态】
-//      Windows 上已经实现：GetModuleFileNameW + 宽字符转 UTF-8；
-//      非 Windows 分支当前返回空串，路径超过 MAX_PATH 时也返回空串。
-//      平台无关性方案尚未收口；Win32 细节关在 platform::window 内部。
+//      Windows 通过 GetModuleFileNameW 取路径，Linux 读取 /proc/self/exe。
+//      平台层取不到目录时返回空串。
 constexpr const char* kLuminosaDirName = "Luminosa";
 
 // 【注意：这里刻意不再有"引导脚本的相对路径"那个常量】
@@ -260,6 +261,16 @@ int main(int argc, char** argv) {
     std::string install_root;
     if (cli.install_root != nullptr) {
         install_root = cli.install_root;
+#ifndef _WIN32
+        // Freeze the tree selected by POSIX lookup, including symlinks before "..".
+        std::error_code ec;
+        const auto root = std::filesystem::canonical(install_root, ec);
+        if (ec) {
+            std::fprintf(stderr, "--root: %s\n", ec.message().c_str());
+            return 1;
+        }
+        install_root = root.native();
+#endif
     } else {
         install_root = wag::platform::executable_dir();
     }

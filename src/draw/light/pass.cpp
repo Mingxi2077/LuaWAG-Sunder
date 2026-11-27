@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace wag::draw {
@@ -144,6 +145,13 @@ bool renderer::light_load_shader(const std::string& dir, std::string& err) {
     return true;
 }
 
+namespace {
+std::uint64_t add_fill(std::uint64_t total, std::uint64_t amount) noexcept {
+    const auto limit = std::numeric_limits<std::uint64_t>::max();
+    return total + std::min(amount, limit - total);
+}
+} // namespace
+
 void renderer::render_light_pass_() {
     if (lights_.empty()) {
         return;
@@ -169,30 +177,38 @@ void renderer::render_light_pass_() {
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    if (!g_light.inst_ready) {
-        gl_api::gen_vertex_arrays(1, &g_light.vao);
-        gl_api::gen_buffers(1, &g_light.quad);
-        gl_api::gen_buffers(1, &g_light.inst);
+    // Statistics belong to each submitted pass, including already initialized resources.
     std::uint64_t fill = 0;
     for (const light::light& l : lights_) {
         const double r = (l.radius > 0.0f) ? (static_cast<double>(l.radius) * 0.5)
                                             : (static_cast<double>(l.width) * 0.5);
-        fill += static_cast<std::uint64_t>(3.141592653589793 * r * r);
+        const double area = 3.141592653589793 * r * r;
+        // 2^64 在 double 中可精确表示；到达该值时已经不能转成 uint64_t。
+        if (area >= 0x1p64) {
+            fill = std::numeric_limits<std::uint64_t>::max();
+            break;
+        }
+        fill = add_fill(fill, static_cast<std::uint64_t>(area));
     }
-    frame_fill_px_ += fill;
-    if (lights_.size() > frame_lights_max_) {
-        frame_lights_max_ = static_cast<std::uint32_t>(lights_.size());
-    }
+    const auto n = static_cast<std::uint32_t>(lights_.size());
+    frame_fill_px_ = add_fill(frame_fill_px_, fill);
+    frame_lights_max_ = std::max(frame_lights_max_, n);
+    cycle_light_stats_.fill_px = add_fill(cycle_light_stats_.fill_px, fill);
+    cycle_light_stats_.lights = std::max(cycle_light_stats_.lights, n);
     {
-        const double ratio = light_fill_ratio_();
+        const double ratio = light_fill_ratio_(frame_fill_px_);
         if (ratio > 32.0 && !warned_fill_) {
             warned_fill_ = true;
-            new_over_fill_ = true;
+            cycle_light_warnings_.fill_ratio = ratio;
             log::warn("light", log::format("光图填充超过 32×",
                                    "fill=" + std::to_string(ratio)));
         }
     }
 
+    if (!g_light.inst_ready) {
+        gl_api::gen_vertex_arrays(1, &g_light.vao);
+        gl_api::gen_buffers(1, &g_light.quad);
+        gl_api::gen_buffers(1, &g_light.inst);
         gl_api::bind_vertex_array(g_light.vao);
         const float quad[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
         gl_api::bind_buffer(gl_api::array_buffer, g_light.quad);

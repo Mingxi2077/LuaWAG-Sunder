@@ -59,7 +59,8 @@ void main() {
     frag = vec4(tint * coverage, 1.0);
 }
 "@
-$run = Invoke-ReleaseTest -PackageDir $PackageDir -ProbeExe $ProbeExe -Fixture "draw_contract.lua" -Assets @{
+$assets = @{
+    "input_batch_inject.dll" = [IO.File]::ReadAllBytes((Join-Path (Split-Path (Resolve-Path -LiteralPath $ProbeExe)) 'input_batch_inject.dll'))
     "black.bmp" = New-SolidBmp 0 0 0
     "red.bmp" = New-SolidBmp 255 0 0
     "blue.bmp" = New-SolidBmp 0 0 255
@@ -67,10 +68,50 @@ $run = Invoke-ReleaseTest -PackageDir $PackageDir -ProbeExe $ProbeExe -Fixture "
     "light.vs" = [Text.Encoding]::ASCII.GetBytes($lightVertex)
     "light.fs" = [Text.Encoding]::ASCII.GetBytes($lightFragment)
 }
+$diagRoot = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
+$priorDiag = $env:WAG_DRAW_CONTRACT_DIAGNOSTICS
+try {
+    $env:WAG_DRAW_CONTRACT_DIAGNOSTICS = $diagRoot
+    $run = Invoke-ReleaseTest -PackageDir $PackageDir -ProbeExe $ProbeExe -Fixture "draw_contract.lua" -Assets $assets
+    $exported = @(Get-Content -LiteralPath (Join-Path $diagRoot 'debug/errors.jsonl') -Encoding UTF8 |
+        ForEach-Object { $_ | ConvertFrom-Json } | Where-Object cls -ceq 'light_budget')
+    $perf = @(Get-Content -LiteralPath (Join-Path $diagRoot 'debug/perf_log.jsonl') -Encoding UTF8 |
+        ForEach-Object { $_ | ConvertFrom-Json })
+} finally {
+    $env:WAG_DRAW_CONTRACT_DIAGNOSTICS = $priorDiag
+    $debugDir = Join-Path $diagRoot 'debug'
+    if ([IO.Directory]::Exists($debugDir)) {
+        foreach ($name in @('errors.jsonl', 'perf_log.jsonl', 'pool_log.jsonl')) {
+            [IO.File]::Delete((Join-Path $debugDir $name))
+        }
+        [IO.Directory]::Delete($debugDir)
+    }
+    [IO.Directory]::Delete($diagRoot)
+}
 $errors = @($run.Lines -cmatch '^\[L2\]\[[^]]+\]\[error\]')
 $failed = @($run.Lines -cmatch '^\[L\d+\]\[[^]]+\]\[draw-contract\] FAIL\b')
 $observed = @($run.Lines -cmatch '^\[L1\]\[[^]]+\]\[draw-contract\] PASS ')
 $expectedNames = @(
+    "active lights before sleep", "idle sleep records zero work", "rejected sleep commit generated no primitives",
+    "rejected sleep commit left counters unchanged", "rejected sleep commit retained light",
+    "restored frame generated primitives", "restored frame counted only legal light work",
+    "control frame generated primitives", "recovery matches control without rejected commit",
+    "retained green light drawn by restored band", "no replay of rejected light over blue",
+    "default 256 below warning", "default 257 counts lights", "active ninth commit warns before tenth",
+    "empty sleep commit counts without light work", "active fill warning survives default 257",
+    "first explicit 257 warns before default 300",
+    "explicit 257 does not warn again", "large representable fill", "within-pass fill saturates",
+    "cross-pass fill saturates", "single light fill saturates", "native next frame rounds each light",
+    "frame preserves disabled blend after hook", "frame preserves enabled blend after hook",
+    "default light pass enables blend before present",
+    "warm light fill recorded", "next frame light fill retained", "light fill accumulates across bands",
+    "no lights clears frame statistics", "default light pass records warm statistics",
+    "quad after full batch survives", "texture change at full batch survives",
+    "sorted equal key red then blue", "sorted equal key blue then red", "sort source precedes blend",
+    "sort blend precedes sequence", "sort does not group textures", "sorted texture exposed strip",
+    "sorted item 2048", "sorted item 2049", "sorted item 65535", "sorted item 65536",
+    "source index 65535", "source index 65536",
+    "short sorted segment after long reverse",
     "stage blue", "stage red (Ext queued first)", "layer blue", "layer red", "z blue", "z red",
     "empty light band blue", "empty light band red", "selected light band red", "selected light band blue",
     "killed before collect", "collected before write, kill and unload", "moved after collect",
@@ -91,7 +132,9 @@ $expectedNames = @(
     "odd light edge", "odd below light edge", "odd mask edge", "odd below mask edge",
     "container higher layer wins", "container lower layer strip", "container higher z wins", "container lower z strip",
     "container before cut strip", "container after cut wins", "container after cut strip", "reuse destination initially empty",
-    "retired slot old position clear", "reused slot next frame visible"
+    "retired slot old position clear", "reused slot next frame visible",
+    "logic emit left no queued tile", "render emit drew moved tile",
+    "shutdown cleared window", "shutdown cleared render context"
 )
 $names = @($observed -creplace '^\[L1\]\[[^]]+\]\[draw-contract\] PASS (.+?) \| .+$', '$1')
 $badNames = @(foreach ($name in $expectedNames) {
@@ -103,10 +146,26 @@ $scriptLines = @($run.Lines -cmatch $scriptPrefix -creplace $scriptPrefix, '')
 $observations = @($scriptLines -cmatch '^OBS stale stretch after letterbox=[1-9]\d*x[1-9]\d*$')
 $observations += @($run.Lines -cmatch '^\[L1\]\[[^]]+\]\[draw-contract\] OBS stale corner pixel=568,(416|384) rgb=\d+,\d+,\d+ gl=0x0$')
 # Stale geometry is an observation, not an API guarantee. Do not require its current size or colors.
-$scriptExpected = @('geometry scene=320x120 frame=320x120 output=640x480 letterbox nearest',
+$scriptExpected = @('init emit rejected', 'geometry scene=320x120 frame=320x120 output=640x480 letterbox nearest',
     'requested snapshot 2', 'requested snapshot 3', 'crop=16x32 stretch linear', 'letterbox corner=16x16',
     'requested snapshot 4', 'stretch corner=16x32', 'requested snapshot 6', 'requested snapshot 7', 'requested snapshot 8',
-    'requested snapshot 9', 'requested snapshot 10')
+    'requested snapshot 9', 'requested snapshot 10', 'logic emit rejected')
+$budgetWarnings = @($run.Lines -cmatch '^\[L2\]\[[^]]+\]\[light\] ')
+if ($budgetWarnings.Count -ne 3 -or $budgetWarnings[0] -cnotmatch 'commit 次数超过 8（本帧 9 次）$' -or
+    $budgetWarnings[1] -cnotmatch '光图填充超过 32×（fill=39\.269907）$' -or
+    $budgetWarnings[2] -cnotmatch '光源数超过 256（本带 257 盏（建议拆带））$') {
+    throw "Unexpected light budget warnings:`n$($budgetWarnings -join "`n")"
+}
+$triggers = @($exported | ForEach-Object { "$($_.frame) $($_.got)" })
+if (($triggers -join '|') -cne '27 commits=9;|29 fill=39.269907;|30 lights=257;') {
+    throw "Incorrect light_budget trigger values: $($triggers -join ', ')"
+}
+$tail = @($perf | Where-Object { $_.frame -ge 27 } | ForEach-Object {
+    "$($_.frame) $($_.light_commits) $($_.light_lights) $($_.light_fill_ratio)"
+})
+if (($tail -join '|') -cne '27 11 1 19.635|28 1 0 0|29 2 257 39.271|30 1 300 0.003|31 1 2 0.001') {
+    throw "Incorrect light workload totals: $($tail -join ', ')"
+}
 $contractLines = @($scriptLines -cnotmatch '^OBS ')
 if ($observed.Count -ne $expectedNames.Count -or $badNames.Count -gt 0 -or $failed.Count -gt 0 -or
     ($contractLines -join "`n") -cne ($scriptExpected -join "`n") -or $errors.Count -gt 0 -or
@@ -115,4 +174,6 @@ if ($observed.Count -ne $expectedNames.Count -or $badNames.Count -gt 0 -or $fail
     throw "Draw-contract receipts mismatch.`n$(($badNames + $errors + $failed + $scriptLines + $observed + $observations) -join "`n")"
 }
 Write-Host "PASS draw-contract $($observed.Count)/$($expectedNames.Count) (test probe, LuaWAG $($run.Version) Release libraries, exit=$($run.ExitCode))"
+Write-Host "  light_budget (frame got): $($triggers -join ' | ')"
+Write-Host "  perf (frame commits lights fill_ratio): $($tail -join ' | ')"
 ($observed + $scriptLines + @($observations -cmatch 'pixel=568,')) | ForEach-Object { Write-Host "  $_" }

@@ -1,11 +1,5 @@
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
+#include "snapshot_crop.hpp"
 #include <windows.h>
-
-extern "C" {
-#include <lua.h>
-#include <lauxlib.h>
-}
 
 namespace {
 
@@ -162,24 +156,6 @@ int geometry(lua_State* L) {
     return 1;
 }
 
-int crop_rgb(lua_State* L) {
-    // load_from_snapshot leaves its new texture bound. Read the crop, not GL_FRONT after swap.
-    const auto level = reinterpret_cast<decltype(&glGetTexLevelParameteriv)>(SDL_GL_GetProcAddress("glGetTexLevelParameteriv"));
-    const auto read = reinterpret_cast<decltype(&glGetTexImage)>(SDL_GL_GetProcAddress("glGetTexImage"));
-    const auto error = reinterpret_cast<decltype(&glGetError)>(SDL_GL_GetProcAddress("glGetError"));
-    if (!level || !read || !error) return luaL_error(L, "Desktop GL texture readback unavailable");
-    GLint w = 0, h = 0;
-    level(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
-    level(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
-    if (w != 1 || h != 1) return luaL_error(L, "Snapshot probe expects a bound 1x1 crop, got %dx%d", w, h);
-    GLubyte rgba[4]{};
-    read(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    const GLenum code = error();
-    if (code != GL_NO_ERROR) return luaL_error(L, "Crop read GL error %d", static_cast<int>(code));
-    for (int i = 0; i < 3; ++i) lua_pushinteger(L, rgba[i]);
-    return 3;
-}
-
 int resize_client(lua_State* L) {
     SDL_Window* win = only_window(L);
     const int w = static_cast<int>(luaL_checkinteger(L, 1));
@@ -238,6 +214,22 @@ extern "C" __declspec(dllexport) int luaopen_display_contract_probe(lua_State* L
     lua_pushcfunction(L, crop_rgb);
     lua_pushcfunction(L, resize_client);
     return 3;
+}
+
+extern "C" __declspec(dllexport) int luaopen_package_root_probe(lua_State* L) {
+    const auto get = reinterpret_cast<decltype(&glGetIntegerv)>(SDL_GL_GetProcAddress("glGetIntegerv"));
+    const char* driver = SDL_GetCurrentVideoDriver();
+    if (!driver || !SDL_GL_GetCurrentContext() || !get) return luaL_error(L, "No active SDL/GL context");
+    GLint major = 0, minor = 0, profile = 0;
+    get(GL_MAJOR_VERSION, &major);
+    get(GL_MINOR_VERSION, &minor);
+    get(GL_CONTEXT_PROFILE_MASK, &profile);
+    lua_pushstring(L, driver);
+    lua_pushinteger(L, major);
+    lua_pushinteger(L, minor);
+    lua_pushboolean(L, (profile & GL_CONTEXT_CORE_PROFILE_BIT) != 0);
+    lua_pushcfunction(L, crop_rgb);
+    return 5;
 }
 
 extern "C" __declspec(dllexport) int luaopen_reload_sleep_probe(lua_State* L) {

@@ -1,4 +1,5 @@
 #include "draw/renderer.hpp"
+#include "diagnostics/diagnostics.hpp"
 #include "engine/engine.hpp"
 #include "log/log.hpp"
 #include "platform/paths.hpp"
@@ -6,12 +7,14 @@
 #include "time/frame.hpp"
 
 #include <SDL3/SDL_opengl.h>
+#include <SDL3/SDL_video.h>
 #include <luajit-2.1/lua.hpp>
 
 #include <array>
 #include <cstdlib>
 #include <cstdio>
 #include <initializer_list>
+#include <limits>
 #include <string>
 
 namespace {
@@ -38,6 +41,16 @@ void receipt(const char* name, bool ok, const char* detail) {
     }
 }
 
+void check_light_stats(wag::draw::renderer& r, const char* name,
+                       std::uint32_t lights, std::uint64_t fill) {
+    const auto stats = r.take_light_stats();
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), "lights=%u fill=%llu expected=%u/%llu",
+                  stats.lights, static_cast<unsigned long long>(stats.fill_px),
+                  lights, static_cast<unsigned long long>(fill));
+    receipt(name, stats.lights == lights && stats.fill_px == fill, detail);
+}
+
 // Test-only observation; never rebind the target to repair a failed pass.
 int draw_target(lua_State* L) {
     GLint current = -1;
@@ -52,6 +65,15 @@ int draw_target(lua_State* L) {
     char detail[80];
     std::snprintf(detail, sizeof(detail), "FBO before=%d after=%d gl=0x%x", before, current, unsigned(error));
     receipt(luaL_checkstring(L, 1), before > 0 && before == current && error == GL_NO_ERROR, detail);
+    return 0;
+}
+
+int set_blend(lua_State* L) {
+    if (lua_toboolean(L, 1)) {
+        glEnable(GL_BLEND);
+    } else {
+        glDisable(GL_BLEND);
+    }
     return 0;
 }
 
@@ -106,6 +128,96 @@ void check_blend(const char* name, bool expected) {
     char detail[64];
     std::snprintf(detail, sizeof(detail), "GL_BLEND=%d expected=%d gl=0x%x", int(enabled), int(expected), unsigned(error));
     receipt(name, enabled == expected && error == GL_NO_ERROR, detail);
+}
+
+void check_light_cycle(const wag::draw::renderer::light_stats_snapshot& s, const char* name, unsigned lights,
+                       std::uint64_t fill, unsigned bands, unsigned commits,
+                       bool over_lights = false, bool over_fill = false, bool over_commits = false) {
+    const double ratio = static_cast<double>(fill) / (wag::light::map_width * wag::light::map_height);
+    char detail[220];
+    std::snprintf(detail, sizeof(detail), "lights=%u fill=%llu bands=%u commits=%u over(lights/fill/commits)=%d/%d/%d ratio=%.12g",
+                  s.lights, static_cast<unsigned long long>(s.fill_px), s.bands, s.commits,
+                  int(s.over_lights), int(s.over_fill), int(s.over_commits), s.fill_ratio);
+    receipt(name, s.lights == lights && s.fill_px == fill && s.fill_ratio == ratio &&
+                  s.bands == bands && s.commits == commits && s.over_lights == over_lights &&
+                  s.over_fill == over_fill && s.over_commits == over_commits, detail);
+}
+
+bool set_client(wag::engine& engine, bool restore) {
+    auto* L = engine.script().raw();
+    lua_getglobal(L, "draw_contract_client");
+    lua_pushboolean(L, restore);
+    if (lua_pcall(L, 1, 0, 0) == 0) return true;
+    receipt("change real client size", false, lua_tostring(L, -1));
+    lua_pop(L, 1);
+    return false;
+}
+
+// Count actual GL geometry, independently of the renderer's light statistics.
+GLuint check_frame_primitives(wag::time::frame_pipeline& pipeline, wag::engine& engine,
+                              const char* name, bool expect_geometry) {
+    const auto gen = reinterpret_cast<PFNGLGENQUERIESPROC>(SDL_GL_GetProcAddress("glGenQueries"));
+    const auto begin = reinterpret_cast<PFNGLBEGINQUERYPROC>(SDL_GL_GetProcAddress("glBeginQuery"));
+    const auto end = reinterpret_cast<PFNGLENDQUERYPROC>(SDL_GL_GetProcAddress("glEndQuery"));
+    const auto result = reinterpret_cast<PFNGLGETQUERYOBJECTUIVPROC>(SDL_GL_GetProcAddress("glGetQueryObjectuiv"));
+    const auto remove = reinterpret_cast<PFNGLDELETEQUERIESPROC>(SDL_GL_GetProcAddress("glDeleteQueries"));
+    if (!gen || !begin || !end || !result || !remove) {
+        receipt(name, false, "GL 3.3 query entry missing");
+        pipeline.run_one_frame(engine);
+        return 0;
+    }
+    GLuint query = 0, primitives = 0;
+    gen(1, &query);
+    begin(GL_PRIMITIVES_GENERATED, query);
+    pipeline.run_one_frame(engine);
+    end(GL_PRIMITIVES_GENERATED);
+    result(query, GL_QUERY_RESULT, &primitives);
+    remove(1, &query);
+    const auto error = glGetError();
+    char detail[80];
+    std::snprintf(detail, sizeof(detail), "primitives=%u gl=0x%x", primitives, unsigned(error));
+    receipt(name, error == GL_NO_ERROR && (primitives != 0) == expect_geometry, detail);
+    return primitives;
+}
+
+void check_native_light_limits(wag::engine& engine) {
+    auto& r = engine.renderer();
+    const auto start = [&] {
+        r.begin_frame(engine.viewport().get_transform(), engine.viewport().get_viewport(),
+                      engine.window().get_frame_geometry());
+    };
+    const auto add = [&](unsigned count, float radius) {
+        wag::light::light light;
+        light.radius = radius;
+        for (unsigned i = 0; i < count; ++i) r.light_add(light);
+    };
+    const auto commit = [&] {
+        std::string err;
+        if (!r.light_band_declare("native", 0, 0, err) || !r.light_commit("native", err))
+            receipt("native light commit", false, err.c_str());
+    };
+    const auto finish = [&] {
+        r.end_frame();
+        r.present_frame();
+    };
+
+    start(); add(256, 2); finish();
+    check_light_cycle(r.take_light_stats(), "default 256 below warning", 256, 768, 0, 0);
+    start(); add(257, 2); finish();
+    check_light_cycle(r.take_light_stats(), "default 257 counts lights", 257, 771, 0, 0);
+    start(); add(257, 2); commit(); finish();
+    check_light_cycle(r.take_light_stats(), "explicit 257 does not warn again", 257, 771, 1, 1);
+    constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
+    start(); add(1, 4.0e9f); finish();
+    check_light_cycle(r.take_light_stats(), "large representable fill", 1, 12'566'370'614'359'173'120ull, 0, 0);
+    start(); add(2, 4.0e9f); finish();
+    check_light_cycle(r.take_light_stats(), "within-pass fill saturates", 2, limit, 0, 0);
+    start(); add(1, 4.0e9f); commit(); add(1, 4.0e9f); finish();
+    check_light_cycle(r.take_light_stats(), "cross-pass fill saturates", 1, limit, 1, 1);
+    start(); add(1, 8.0e9f); finish();
+    check_light_cycle(r.take_light_stats(), "single light fill saturates", 1, limit, 0, 0);
+    start(); add(2, 3); finish();
+    check_light_cycle(r.take_light_stats(), "native next frame rounds each light", 2, 14, 0, 0);
 }
 
 void run_contract(wag::engine& engine) {
@@ -164,10 +276,12 @@ void run_contract(wag::engine& engine) {
 
     pipeline.run_one_frame(engine); // Cold band mask, matching spaces, letterbox.
     snapshot(r, {{"cold self_only member", 416, 272, cyan}, {"cold self_only nonmember", 384, 272, blue}});
+    check_light_stats(r, "warm light fill recorded", 1, 1256);
 
     pipeline.run_one_frame(engine);
     snapshot(r, {{"different spaces member", 416, 304, cyan}, {"different spaces nonmember", 384, 304, blue},
                  {"no light at doubled x", 512, 304, blue}});
+    check_light_stats(r, "next frame light fill retained", 1, 1256);
     // Report, do not bless a particular mapping for a crop after an uncaptured mode change.
     // Capture-time geometry yields black/red; the newer letterbox samples blue/blue.
     for (const int y : {416, 384}) {
@@ -183,6 +297,7 @@ void run_contract(wag::engine& engine) {
 
     pipeline.run_one_frame(engine);
     snapshot(r, {{"draw after render-hook crop", 320, 240, red}});
+    check_light_stats(r, "no lights clears frame statistics", 0, 0);
 
     // Exercise both incoming states only after the ordinary next-frame alpha test.
     glDisable(GL_BLEND);
@@ -204,6 +319,7 @@ void run_contract(wag::engine& engine) {
     pipeline.run_one_frame(engine);
     snapshot(r, {{"even light edge", 160, 240, cyan}, {"even below light edge", 160, 239, black},
                  {"even mask edge", 480, 240, cyan}, {"even below mask edge", 480, 239, black}});
+    check_light_stats(r, "light fill accumulates across bands", 1, 392);
     pipeline.run_one_frame(engine);
     snapshot(r, {{"odd light edge", 160, 240, cyan}, {"odd below light edge", 160, 239, black},
                  {"odd mask edge", 480, 240, cyan}, {"odd below mask edge", 480, 239, black}}, 481);
@@ -217,7 +333,66 @@ void run_contract(wag::engine& engine) {
                  {"container after cut strip", 360, 240, blue}, {"reuse destination initially empty", 496, 240, black}}, 481);
     pipeline.run_one_frame(engine);
     snapshot(r, {{"retired slot old position clear", 328, 240, black},
-                 {"reused slot next frame visible", 496, 240, blue}}, 481);
+                 {"reused slot next frame visible", 496, 240, blue},
+                 {"logic emit left no queued tile", 528, 240, black},
+                 {"render emit drew moved tile", 576, 240, red}}, 481);
+    pipeline.run_one_frame(engine);
+    check_light_stats(r, "default light pass records warm statistics", 2, 2512);
+    pipeline.run_one_frame(engine);
+    snapshot(r, {{"quad after full batch survives", 220, 240, blue}}, 481);
+    pipeline.run_one_frame(engine);
+    snapshot(r, {{"texture change at full batch survives", 220, 240, red}}, 481);
+    pipeline.run_one_frame(engine);
+    snapshot(r, {{"sorted equal key red then blue", 60, 240, {64,0,128}, 1},
+                 {"sorted equal key blue then red", 140, 240, {128,0,64}, 1},
+                 {"sort source precedes blend", 220, 240, blue},
+                 {"sort blend precedes sequence", 300, 240, {255,0,255}},
+                 {"sort does not group textures", 404, 240, red},
+                 {"sorted texture exposed strip", 388, 240, blue}}, 481);
+    pipeline.run_one_frame(engine);
+    snapshot(r, {{"sorted item 2048", 60, 240, red}, {"sorted item 2049", 140, 240, blue},
+                 {"sorted item 65535", 220, 240, blue}, {"sorted item 65536", 300, 240, red},
+                 {"source index 65535", 460, 240, blue}, {"source index 65536", 540, 240, red},
+                 {"short sorted segment after long reverse", 396, 240, red}}, 481);
+    pipeline.run_one_frame(engine);
+    check_blend("frame preserves disabled blend after hook", false);
+    pipeline.run_one_frame(engine);
+    check_blend("frame preserves enabled blend after hook", true);
+    pipeline.run_one_frame(engine);
+    check_blend("default light pass enables blend before present", true);
+
+    pipeline.run_one_frame(engine);
+    check_light_cycle(r.last_light_stats(), "active lights before sleep", 2, 2512, 2, 1);
+    if (!set_client(engine, false)) return;
+    pipeline.run_one_frame(engine);
+    check_light_cycle(r.last_light_stats(), "idle sleep records zero work", 0, 0, 0, 0);
+    check_frame_primitives(pipeline, engine, "rejected sleep commit generated no primitives", false);
+    check_light_cycle(r.last_light_stats(), "rejected sleep commit left counters unchanged", 0, 0, 0, 0);
+    const auto pending = r.light_count();
+    receipt("rejected sleep commit retained light", pending == 1, std::to_string(pending).c_str());
+    if (!set_client(engine, true)) return;
+    const auto restored = check_frame_primitives(pipeline, engine, "restored frame generated primitives", true);
+    check_light_cycle(r.last_light_stats(), "restored frame counted only legal light work", 2, 480, 2, 2);
+    snapshot(r, {{"retained green light drawn by restored band", 336, 240, green},
+                 {"no replay of rejected light over blue", 304, 240, blue}});
+    pipeline.run_one_frame(engine);
+    check_light_cycle(r.last_light_stats(), "active ninth commit warns before tenth",
+                      1, 10'178'760, 11, 11, false, false, true);
+    if (!set_client(engine, false)) return;
+    pipeline.run_one_frame(engine);
+    check_light_cycle(r.last_light_stats(), "empty sleep commit counts without light work", 0, 0, 1, 1);
+    if (!set_client(engine, true)) return;
+    pipeline.run_one_frame(engine);
+    check_light_cycle(r.last_light_stats(), "active fill warning survives default 257",
+                      257, 20'358'291, 2, 2, false, true);
+    pipeline.run_one_frame(engine);
+    check_light_cycle(r.last_light_stats(), "first explicit 257 warns before default 300",
+                      300, 1671, 1, 1, true);
+    const auto control = check_frame_primitives(pipeline, engine, "control frame generated primitives", true);
+    char detail[80];
+    std::snprintf(detail, sizeof(detail), "restored=%u control=%u", restored, control);
+    receipt("recovery matches control without rejected commit", restored == control && control != 0, detail);
+    check_native_light_limits(engine);
 }
 } // namespace
 
@@ -225,6 +400,10 @@ int main() {
     const auto root = wag::platform::executable_dir();
     wag::log::init(root, false, wag::log::mode::non_interactive);
     wag::paths::set_install_root(root);
+    wag::diagnostics::set_enabled(true);
+    if (const char* dir = std::getenv("WAG_DRAW_CONTRACT_DIAGNOSTICS")) {
+        wag::diagnostics::set_output_dir(dir);
+    }
     wag::engine engine;
     engine.set_focus_pause(false);
     wag::boot_sequence(engine);
@@ -236,19 +415,24 @@ int main() {
     lua_setglobal(L, "draw_contract_as_ext");
     lua_pushcfunction(L, draw_target);
     lua_setglobal(L, "draw_contract_target");
+    lua_pushcfunction(L, set_blend);
+    lua_setglobal(L, "draw_contract_set_blend");
 
-    bool passed = false;
-    if (wag::script::run_script_file(engine.script(), root + "/Luminosa/WagLib/init.lua") &&
-        engine.frame_loop_requested()) {
+    const bool ready = wag::script::run_script_file(engine.script(), root + "/Luminosa/WagLib/init.lua") &&
+                       engine.frame_loop_requested();
+    if (ready) {
         run_contract(engine);
-        passed = first_failure.empty();
     }
     wag::shutdown_sequence(engine);
+    const bool window_created = engine.window().is_created();
+    const bool has_context = engine.renderer().has_context();
+    receipt("shutdown cleared window", !window_created, window_created ? "is_created=true" : "is_created=false");
+    receipt("shutdown cleared render context", !has_context, has_context ? "has_context=true" : "has_context=false");
     // The shared package runner prints only a log tail on nonzero exit.
     if (!first_failure.empty()) {
         wag::log::record("draw-contract", "failed checks: " + failed_names);
         wag::log::record("draw-contract", "first failure: " + first_failure);
     }
     wag::log::shutdown();
-    return passed ? 0 : 1;
+    return ready && first_failure.empty() ? 0 : 1;
 }

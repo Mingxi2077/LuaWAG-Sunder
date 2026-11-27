@@ -310,14 +310,17 @@ function ExtFrameFunc(info)
         return
     end
     M.ext_frames = M.ext_frames + 1
-    if CASE:sub(1, 5) == "light" and M.ext_frames == 2 then
-        run_light_case()
-    elseif CASE:sub(1, 9) == "container" and M.ext_frames == 1 then
+    if CASE:sub(1, 9) == "container" and M.ext_frames == 1 then
         run_container_case()
     end
 end
 
 function ExtRenderFunc(info)
+    if CASE:sub(1, 5) == "light" then
+        M.render_frames = M.render_frames + 1
+        if M.render_frames == 2 and not M.done then run_light_case() end
+        return
+    end
     if CASE:sub(1, 3) ~= "fbo" then
         return
     end

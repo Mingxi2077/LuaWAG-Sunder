@@ -23,6 +23,8 @@
 add_library(wag_draw STATIC
     gl_api.cpp
     gl_api.hpp
+    render_trace.cpp
+    render_trace.hpp
     renderer.cpp
     renderer_restore.cpp
     light/targets.cpp
@@ -78,6 +80,9 @@ endif()
 #   它**不导出** GL 函数。
 if(WIN32)
     target_link_libraries(wag_draw PRIVATE opengl32)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET wag_sdl3)
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(wag_draw PRIVATE OpenGL::GL)
 endif()
 
 set_target_properties(wag_draw PROPERTIES
