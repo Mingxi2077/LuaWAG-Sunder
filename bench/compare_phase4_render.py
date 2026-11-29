@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from run_phase2_draw import expect, nearest_rank
-from run_phase4_render import CASES, check_spawn_order, launch
+from run_phase4_render import CASES, check_spawn_order, launch, scene_items
 from run_seedgame_render import release_build
 from seedgame_geometry import COUNTERS, WINDOW_MS
 
@@ -22,6 +22,11 @@ RATE_VALUES = re.compile(r"（fps=\d+(?:\.\d+)?\s+每帧=(\d+\.\d{3}) ms）")
 
 
 def check_geometry(log, times, batches, items):
+    """Check native windows against a fixed batch count or one observed count per cycle."""
+    fixed_batches = isinstance(batches, int)
+    units_per_cycle = batches if fixed_batches else items
+    if not fixed_batches:
+        expect(len(batches), len(times), "A/B batch count coverage")
     windows = covered_min = covered_max = 0
     rate_ms = last_stats_ms = None
     for line in log:
@@ -51,11 +56,13 @@ def check_geometry(log, times, batches, items):
         # Millisecond ties can leave a range for the zero-batch fixture.
         low = max(covered_min + 1, bisect_left(times, stamp))
         high = bisect_right(times, rate_ms)
-        if batches:
-            cycles, remainder = divmod(submissions, batches)
+        if units_per_cycle:
+            cycles, remainder = divmod(submissions if fixed_batches else primitives, units_per_cycle)
             end = covered_max + cycles
             if remainder or cycles == 0 or not low <= end <= high:
                 raise ValueError(f"native geometry window ends at {end}, expected cycles {low}..{high}")
+            if not fixed_batches:
+                expect(submissions, sum(batches[covered_max:end]), "A/B native submissions")
             low = high = end
         else:
             expect(submissions, 0, "A/B empty submissions")
@@ -107,15 +114,19 @@ def validate_plain(output, case, warmup, samples, *, historical=False):
     expect((len(scene), len(perf)), (warmup+samples, warmup+samples), "A/B complete frame count")
     count = CASES[case]
     batches = 3 if case == "light-bands" else count if "alternate" in case else (count+2047)//2048
-    items = 3 if case == "light-bands" else count
-    coverage = check_geometry(log, [row["t"] for row in perf], batches, items)
+    items = scene_items(case)
+    window_batches = [row["draw_calls"] for row in perf] if case == "mixed-layer" else batches
+    coverage = check_geometry(log, [row["t"] for row in perf], window_batches, items)
     for cycle, (fixture, row) in enumerate(zip(scene, perf), 1):
         logical = cycle - min(max(cycle - (warmup+2), 0), 3) if case == "pause" else cycle
         expect(int(fixture["cpu_frame"]), cycle, "A/B cycle")
         expect(int(fixture["logical_frame"]), logical, "A/B logical frame")
         expect(row["frame"], logical, "A/B diagnostic frame")
         expect(row["containers"], count, "A/B live count")
-        expect(row["draw_calls"], batches, "A/B draw batches")
+        if case != "mixed-layer":
+            expect(row["draw_calls"], batches, "A/B draw batches")
+        elif row["draw_calls"] < 1:
+            raise ValueError(f"cycle {cycle}: missing mixed-layer draw calls")
         expect(row["target_fps"], 60, "A/B target frame rate")
         expect(row["light_lights"], 1 if case == "light-bands" else 0, "A/B maximum pass lights")
         expect(row["light_commits"], 3 if case == "light-bands" else 0, "A/B light commit count")

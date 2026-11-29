@@ -68,6 +68,16 @@ class PlainRenderValidationTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.validate()
 
+    def test_mixed_layer_window_counts_quads_with_varying_draw_calls(self):
+        self.input.unlink()
+        for index, row in enumerate(self.perf):
+            row.update(containers=0, draw_calls=4 + index)
+        self.log = self.log.replace(self.stats, "渲染统计（提交=39 flush=39 顶点=101400 图元=25350）")
+        self.assertEqual(self.validate("mixed-layer")["covered_cycles_min"], 6)
+        self.perf[2]["draw_calls"] += 1
+        with self.assertRaisesRegex(ValueError, "submissions"):
+            self.validate("mixed-layer")
+
     def test_unreported_full_second_is_not_a_partial_tail(self):
         self.log = self.log.replace(self.rate, "帧率（fps=2.0  每帧=500.000 ms）")
         self.log = self.log.replace(".102Z", ".051Z").replace("=6 ", "=3 ").replace("49152", "24576").replace("12288", "6144")
@@ -102,6 +112,25 @@ class PlainRenderValidationTests(unittest.TestCase):
         log[2] = log[2].replace("1000.000", "500.000")
         with self.assertRaisesRegex(ValueError, "mean"):
             check_geometry(log, [0, 25000, 26000], 1, 1)
+
+    def test_fixed_batches_keyword(self):
+        times = [row["t"] for row in self.perf]
+        result = check_geometry(self.log.splitlines(), times, batches=1, items=2048)
+        self.assertEqual(result["covered_cycles_min"], 6)
+
+    def test_per_frame_batches_follow_native_window_boundaries(self):
+        times = [0, 1000, 2000]
+        log = []
+        for second, submissions, quads in ((1, 7, 16), (2, 5, 8)):
+            header = f"[L1][1970-01-01T00:00:0{second}.000Z][debug] "
+            log.extend([header + "帧率（fps=1.0  每帧=1000.000 ms）",
+                        header + f"渲染统计（提交={submissions} flush={submissions} 顶点={4*quads} 图元={quads}）"])
+        self.assertEqual(check_geometry(log, times, batches=[3, 4, 5], items=8)["geometry_windows"], 2)
+        # Same total, but one submission has moved into the wrong window.
+        with self.assertRaisesRegex(ValueError, "submissions"):
+            check_geometry(log, times, batches=[3, 5, 4], items=8)
+        with self.assertRaisesRegex(ValueError, "batch count coverage"):
+            check_geometry(log, times, batches=[3, 4], items=8)
 
     def test_empty_frame_clock_tie_reports_bounds(self):
         self.input.write_text("case,count,z_order\nempty,0,0\n")

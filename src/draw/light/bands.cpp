@@ -185,6 +185,7 @@ renderer::take_light_stats_and_warnings_() noexcept {
 //  【坐标】顶点是内部画布距顶像素；归一化到场景视口后，shader 按 u_band_space 采样。
 // =============================================================================
 
+#if defined(WAG_HAVE_SDL3)
 void renderer::render_band_mask_(std::int64_t from, std::int64_t to) {
 #if defined(WAG_DEVTOOLS_TRACE)
     render_trace::count(render_trace::counter::mask_passes);
@@ -193,13 +194,20 @@ void renderer::render_band_mask_(std::int64_t from, std::int64_t to) {
     const int bh = light::map_height;
     ensure_render_target_(band_mask_, bw, bh, false);
     bind_render_target_(band_mask_);
-    glDisable(GL_BLEND);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
     std::vector<float> tris;
     for (const draw_item& it : draw_items_) {
         if (it.layer < from || it.layer > to) {
+            continue;
+        }
+        if (it.source == 0) {
+            const auto& instance = frame_instances_[it.vertex_begin];
+            for (const auto corner : container_indices_) {
+                tris.push_back(instance.corners[corner][0]);
+                tris.push_back(instance.corners[corner][1]);
+            }
             continue;
         }
         if (it.vertex_begin + it.vertex_count > frame_vertices_.size()) {
@@ -278,7 +286,11 @@ void main() { frag = vec4(1.0, 0.0, 0.0, 1.0); }
         gl_api::uniform_4f(r.u_box, frame_box_[0], top,
                            frame_box_[2], frame_box_[3]);
     }
+    // 遮罩写覆盖值；下一批场景图元沿用进入本带时的混合开关。
+    const bool blend_enabled = glIsEnabled(GL_BLEND) == GL_TRUE;
+    if (blend_enabled) glDisable(GL_BLEND);
     gl_api::draw_arrays(GL_TRIANGLES, 0, static_cast<gl_api::int_t>(tris.size() / 2));
+    if (blend_enabled) glEnable(GL_BLEND);
     gl_api::bind_vertex_array(0);
     unbind_render_target_();
     band_mask_active_ = true;
@@ -458,4 +470,7 @@ void renderer::debug_budget_selftest_() {
     bands_.clear();
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 }
+#else
+void renderer::render_band_mask_(std::int64_t, std::int64_t) {}
+#endif
 } // namespace wag::draw

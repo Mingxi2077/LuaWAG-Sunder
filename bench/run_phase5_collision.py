@@ -91,10 +91,14 @@ def workload(case, action):
     pairs_per_tile = math.comb(4*k, 2) if mixed else 2 * math.comb(2*k, 2)
     unique = (case.quartets // k) * pairs_per_tile if grid else 0
     pair_hits = case.quartets * k * 3 if mixed else 0
-    work = {r: (n, 2*k if mixed else 0) if r == "one" else (unique, pair_hits) for r in requests}
+    # Mixed: 2k objects from each group share the right cell. Points: each
+    # cell contains k from each group. Count each cross-group pair once.
+    pair_scans = case.quartets * k * (4 if mixed else 2) if action == "pair" else unique
+    work = {r: (n, 2*k if mixed else 0) if r == "one" else (pair_scans, pair_hits) for r in requests}
     return dict(items=n if requests else 0,
                 grid_entries=case.quartets * (6 if case.shape == "mixed" else 4) if grid else 0,
-                unique_candidates=unique, work=work)
+                unique_candidates=unique, public_candidates=sum(n if r == "one" else unique for r in requests),
+                work=work)
 
 
 def fixture(case, warmup, samples):
@@ -195,7 +199,7 @@ def validate(output, case, warmup, samples, *, require_trace=False):
                    (cycle, cycle, cycle+1, phase, action), f"{label} source of Lua stats")
             for name in GROUPS:
                 expect(int(s[name]), work[name][1] if name in work else -1, f"{label} {name} callback hits")
-            counts = len(work), expected["items"], sum(v[0] for v in work.values()), sum(v[1] for v in work.values())
+            counts = len(work), expected["items"], expected["public_candidates"], sum(v[1] for v in work.values())
             expect(tuple(int(s[k]) for k in ("requests", "items", "candidates", "hits")), counts, f"{label} Lua stats")
             row["collision_ms"] = duration(s["ms"], label)
             # perf_log rounds frame_ms to three decimal places.
@@ -221,6 +225,7 @@ def validate(output, case, warmup, samples, *, require_trace=False):
     result = dict(**case._asdict(), containers=4*case.quartets, warmup=warmup, samples=samples,
                   trace="collision" if trace else "absent",
                   expected_grid_entries=expected["grid_entries"], expected_unique_candidates=expected["unique_candidates"],
+                  expected_public_candidates=expected["public_candidates"],
                   expected_request_scans=sum(v[0] for v in expected["work"].values()),
                   expected_hits=sum(v[1] for v in expected["work"].values()))
     for key in ("frame_ms", "collision_ms"):

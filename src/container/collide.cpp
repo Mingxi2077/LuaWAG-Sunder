@@ -35,6 +35,7 @@ void collision_world::rebuild_(bool build_grid) {
     items_.clear();
     pairs_.clear();
     pairs_valid_ = false;
+    candidate_count_ = 0;
     grid_.clear();
 
     for (std::uint32_t p = 0; p < static_cast<std::uint32_t>(pools_.pool_count());
@@ -60,7 +61,7 @@ void collision_world::rebuild_(bool build_grid) {
 
             if (build_grid) {
                 const hit_aabb box = hit_world_aabb(e, c.x, c.y, c.rot);
-                grid_.insert(static_cast<std::uint32_t>(items_.size() - 1), box);
+                grid_.insert(static_cast<std::uint32_t>(items_.size() - 1), box, c.group);
             }
         }
     }
@@ -69,13 +70,18 @@ void collision_world::rebuild_(bool build_grid) {
 }
 
 void collision_world::check(std::uint8_t gA, std::uint8_t gB, report_fn fn,
-                            void* user) {
- // 候选对与组别无关，同一 rebuild 的多个组对请求共享一份宽相结果。
+                            void* user, bool single_request) {
+ // 单组对只物化匹配的候选。多个请求共享完整候选表，各回调后仍复查句柄与位姿。
     if (!pairs_valid_) {
         WAG_SEAM_COLLISION(candidate_begin, 0);
-        grid_.candidate_pairs(pairs_);
-        pairs_valid_ = true;
-        WAG_SEAM_COLLISION(candidate_end, pairs_.size());
+        if (single_request) {
+            candidate_count_ = grid_.group_pairs(gA, gB, pairs_);
+        } else {
+            grid_.candidate_pairs(pairs_);
+            candidate_count_ = pairs_.size();
+            pairs_valid_ = true;
+        }
+        WAG_SEAM_COLLISION(candidate_end, candidate_count_);
     }
 
     WAG_SEAM_COLLISION(pair_begin, (std::uint32_t{gA} << 8) | gB);

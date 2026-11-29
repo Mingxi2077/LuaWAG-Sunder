@@ -44,7 +44,7 @@ def verify_trace(phase, stats, sample):
         return
     expect(sample["path"], "pair" if stats["requests"] else "empty", label)
     validate_settlement_time(sample, stats["ms"])
-    observed = (sample["request_count"], sample["items"], sample["request_scans"], sample["hits"])
+    observed = (sample["request_count"], sample["items"], sample["unique_candidates"], sample["hits"])
     expect(observed, tuple(stats[key] for key in COUNTS), label)
     for request in sample["requests"]:
         expect((request["kind"], request["group_a"], request["group_b"]), ("pair", 1, 3), label)
@@ -75,7 +75,7 @@ def summarize(folder, *, trace=False):
             if trace and sample["path"] == "pair":
                 record.update(grid_entries=sample["grid_entries"], rebuild_ns=sample["rebuild_ns"],
                               candidate_ns=sample["candidate_ns"], unique_candidates=sample["unique_candidates"],
-                              query_ns=sum(r["query_ns"] for r in sample["requests"]),
+                              request_scans=sample["request_scans"], query_ns=sum(r["query_ns"] for r in sample["requests"]),
                               callback_ns=sum(r["callback_ns"] for r in sample["requests"]))
             groups[action].append(record)
     if replay_check["play"] != replay_check["replay"]:

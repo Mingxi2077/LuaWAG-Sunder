@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
-from run_phase5_collision import Case, ROOT, build_identity, main, ordered_hits, read_csv, validate
+from run_phase5_collision import Case, ROOT, build_identity, main, ordered_hits, read_csv, validate, workload
 
 
 class CollisionWorkloadTests(unittest.TestCase):
@@ -24,6 +24,19 @@ class CollisionWorkloadTests(unittest.TestCase):
             hits = ordered_hits(case, "forward")
             self.assertEqual(len(hits), 3 * per_tile)
             self.assertTrue(all((a-1)//8 == (b-1)//8 for a, b in hits))
+
+    def test_pair_scans_count_both_groups_in_each_occupied_cell(self):
+        # Two quartets per tile, three tiles. Mixed spans overlap in both cells.
+        for shape, unique, filtered, hits in (("mixed", 84, 48, 36), ("points", 36, 24, 0)):
+            with self.subTest(shape=shape):
+                case = Case(6, 2, 2, shape, "pair")
+                pair = workload(case, "pair")
+                self.assertEqual((pair["public_candidates"], pair["work"]["forward"]),
+                                 (unique, (filtered, hits)))
+                multi = workload(case, "multi")
+                self.assertEqual(multi["public_candidates"], 24 + 2*unique)
+                self.assertEqual(multi["work"]["forward"], (unique, hits))
+                self.assertEqual(multi["work"]["reverse"], (unique, hits))
 
     def fixture(self, dest):
         case = Case(1, 1, 1, "mixed", "multi")
@@ -92,21 +105,21 @@ class CollisionWorkloadTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate(dest, case, 1, 1)
 
-    def write_trace(self, dest, durations_ms, grid=6, unique=6, reverse_group=0x0201):
-        # One four-object tile occupies six grid entries. Two pair queries each
-        # visit six cached pairs, and check_one scans four objects.
+    def write_trace(self, dest, durations_ms, grid=6, unique=6, reverse_group=0x0201, *, single_scans=None):
+        # Multi deliberately delivers in a different order than registration.
+        requests = ((5030, 0x0102, unique, 3), (5031, 2, 4, 2), (5030, reverse_group, unique, 3))
+        if single_scans is not None:
+            requests = ((5030, 0x0102, single_scans, 3),)
         with (dest / "trace.csv").open("w", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(("t_ns", "frame", "stage", "kind", "domain", "a", "b"))
             start = 0
             for cycle, elapsed_ms in enumerate([*durations_ms, 0], 1):
                 elapsed = round(elapsed_ms * 1_000_000)  # trace.csv stores t_ns.
-                events = [(5000, cycle), (5001, 3 if elapsed else 0)]
+                events = [(5000, cycle), (5001, len(requests) if elapsed else 0)]
                 if elapsed:
                     events += [(5010, 1), (5011, 4), (5012, grid), (5020, 0), (5021, unique)]
-                    # Deliberately deliver in a different order than registration.
-                    for tag, group, scans, hits in ((5030, 0x0102, unique, 3),
-                                                    (5031, 2, 4, 2), (5030, reverse_group, unique, 3)):
+                    for tag, group, scans, hits in requests:
                         events += [(tag, group), (5032, scans), (5040, hits), (5041, 0)]
                 events.append((5003, 0))
                 writer.writerow((start, cycle, "main_logic", "enter", "core", 6, 0))
@@ -117,6 +130,26 @@ class CollisionWorkloadTests(unittest.TestCase):
                 start += elapsed + 100
                 writer.writerow((start, cycle, "main_logic", "exit", "core", 6, 0))
         self.trace_dump_log(dest)
+
+    def test_single_pair_checks_public_candidates_and_physical_visits_independently(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder)
+            case = self.fixture(dest)._replace(action="pair")
+            proof = dest / "ordered-hits.csv"
+            proof.write_text(proof.read_text().split("reverse,")[0])
+            stats = dest / "collision.csv"
+            rows = stats.read_text().replace(",multi,3,4,16,8,", ",pair,1,4,6,3,").replace(",3,3,2\n", ",3,-1,-1\n")
+            stats.write_text(rows)
+            self.write_trace(dest, [0.7, 0.9, 0.2], single_scans=4)
+            report = validate(dest, case, 1, 1, require_trace=True)
+            self.assertEqual((report["expected_public_candidates"], report["expected_request_scans"]), (6, 4))
+            stats.write_text(rows.replace(",pair,1,4,6,3,", ",pair,1,4,4,3,"))
+            with self.assertRaisesRegex(ValueError, "Lua stats"):
+                validate(dest, case, 1, 1, require_trace=True)
+            stats.write_text(rows)
+            self.write_trace(dest, [0.7, 0.9, 0.2], single_scans=6)
+            with self.assertRaisesRegex(ValueError, "trace requests"):
+                validate(dest, case, 1, 1, require_trace=True)
 
     def test_trace_grid_and_named_requests_have_independent_expectations(self):
         for grid, unique, reverse_group, valid in ((6, 6, 0x0201, True), (4, 6, 0x0201, False),

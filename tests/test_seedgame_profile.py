@@ -1,9 +1,11 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
-from seedgame_profile import STAGES, stage_durations
+from seedgame_profile import STAGES, profile, stage_durations
 
 
 class SeedGameStageTests(unittest.TestCase):
@@ -94,6 +96,47 @@ class SeedGameStageTests(unittest.TestCase):
                 r.update(a=r["a"]+6, stage="-")
         with self.assertRaises(ValueError):
             self.read()
+
+
+class SeedGamePresentationReportTests(unittest.TestCase):
+    def report(self, traced, query_markers=True):
+        actions = ("play", "resume_pause", "play", "replay", "replay",
+                   "resume_replay_pause", "replay", "replay")
+        phases, perf = [], []
+        for index, action in enumerate(actions):
+            row = dict(action=action, bullets=0)
+            if traced:
+                for key in ("items", "frame_begin_us", "render_begin_us", "scene_render_us",
+                            "ext_logic_us", "main_logic_us", "post_render_hooks_us", "sort_check_us",
+                            "sort_us", "batch_us", "submit_us", "present_blit_us", "gpu_ns"):
+                    row[key] = 0
+                row.update(swap_cpu_us=99 if index % 2 == 0 else 1, gpu_status="ready")
+                if query_markers:
+                    row.update(blend_query_us=100 - row["swap_cpu_us"], blend_query_location="after_sort")
+            phases.append(row)
+            perf.append(dict(frame_ms=index + 1, draw_calls=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / ("trace.csv" if traced else "stderr.log")).touch()
+            with patch("seedgame_profile.validate", return_value=(phases, perf)), patch("seedgame_profile.read_trace"):
+                return profile(folder)
+
+    def test_sum_uses_same_cycle_before_quantiles(self):
+        result = self.report(traced=True)
+        for part in ("replay_before_pause", "replay_after_resume"):
+            self.assertEqual(result[part]["cycles"], 2)
+            self.assertEqual(result[part]["blend_query_swap_us"], [100, 100])
+            self.assertEqual(result[part]["blend_query_us"][1] + result[part]["swap_cpu_us"][1], 198)
+
+    def test_resume_groups_without_query_markers(self):
+        for traced in (False, True):
+            with self.subTest(traced=traced):
+                result = self.report(traced, query_markers=False)
+                self.assertEqual(result["play_before_pause"]["frame_ms"], [1, 1])
+                self.assertEqual(result["play_after_resume"]["frame_ms"], [3, 3])
+                self.assertEqual(result["replay_before_pause"]["frame_ms"], [4, 5])
+                self.assertEqual(result["replay_after_resume"]["frame_ms"], [7, 8])
+                self.assertNotIn("blend_query_swap_us", result["replay"])
 
 
 if __name__ == "__main__":

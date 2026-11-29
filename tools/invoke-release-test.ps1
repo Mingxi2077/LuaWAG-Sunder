@@ -108,16 +108,18 @@ function Invoke-ReleaseTest {
                     Start-Sleep -Milliseconds 20
                 }
                 [IO.File]::WriteAllText((Join-Path $runDir 'debug/command.txt'), "reload scripts`n")
-                $statusPath = $snapshots['reload_status.json']
-                while (-not ([IO.File]::Exists($statusPath) -and
-                    (Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json).phase -ceq 'committed')) {
-                    if ($process.HasExited -or $deadline.Elapsed.TotalSeconds -gt 10) { throw "Native reload did not commit." }
-                    Start-Sleep -Milliseconds 20
-                }
-                $before = (Get-Item -LiteralPath $perf).Length
-                while ((Get-Item -LiteralPath $perf).Length -le $before) {
-                    if ($process.HasExited -or $deadline.Elapsed.TotalSeconds -gt 10) { throw "No frames after native reload." }
-                    Start-Sleep -Milliseconds 20
+                # Do not open reload_status.json while the player atomically replaces it.
+                # The first completion may belong to the frame already in flight; the next
+                # frame consumes the command, and a third proves the loop kept advancing.
+                # Both native fixtures check the actual committed snapshot after exit.
+                for ($cycle = 0; $cycle -lt 3; ++$cycle) {
+                    $before = (Get-Item -LiteralPath $perf).Length
+                    while ((Get-Item -LiteralPath $perf).Length -le $before) {
+                        if ($process.HasExited -or $deadline.Elapsed.TotalSeconds -gt 10) {
+                            throw "No completed frames after native reload command."
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
                 }
                 $process.Refresh()
                 if (-not $process.CloseMainWindow()) { throw "Could not close native test window." }

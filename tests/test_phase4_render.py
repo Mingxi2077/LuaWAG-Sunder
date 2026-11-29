@@ -1,17 +1,20 @@
 import csv
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+import run_phase4_render
 from run_phase4_render import validate
 
 
 class Phase4ValidationTests(unittest.TestCase):
     def fixture(self, output, case="sorted", wrong_breaks=False, stuck_pause=False, gpu="ready",
-                targets=None, z_order=None):
+                targets=None, z_order=None, instanced=False, upload=None, mixed_batches=4, mixed_items=4225):
         pause = case == "pause"
         logical = [1, 2, 3, 3, 3, 3, 4, 5, 6, 7] if pause else list(range(1, 11))
         if stuck_pause:
@@ -27,11 +30,19 @@ class Phase4ValidationTests(unittest.TestCase):
                               domain="draw", a=tag, b=value))
 
         light = case == "light-bands"
+        mixed = case == "mixed-layer"
         if light:
             count, batches, byte_count, capacity, end = 0, 3, 324, 0, 3
+        elif instanced:
+            byte_count = count * 52
+        if mixed:
+            count, batches, byte_count, capacity, end = 0, mixed_batches, mixed_items*108, 0, 1
+        if upload is not None:
+            byte_count = upload
         if z_order is None:
             z_order = 0 if light else 527961089 if pause else 1803517697
-        (output / "render-input.csv").write_text(f"case,count,z_order\n{case},{count},{z_order}\n")
+        if not mixed:
+            (output / "render-input.csv").write_text(f"case,count,z_order\n{case},{count},{z_order}\n")
         event(1, 4060, 0 if gpu == "unsupported" else 64)
         for cycle, frame in enumerate(logical, 1):
             event(frame, 4000, cycle)
@@ -39,8 +50,10 @@ class Phase4ValidationTests(unittest.TestCase):
             if light:
                 for stage, tag, target in targets:
                     event(frame, tag, target, stage)
-            values = [2, 0, 20, 7, 2, 4, 3 if light else count, batches, byte_count,
-                      0, capacity, end, 0, 0, 2 if light else 0, int(light), int(light)]
+            items = mixed_items if mixed else 3 if light else count
+            state = batches - 1 if mixed else 0
+            values = [2, 0, 20, 7, 2, 4, items, batches, byte_count,
+                      state, capacity, end, state, 0, 2 if light else 0, int(light), int(light)]
             for tag, value in zip([*range(4010, 4016), *range(4020, 4031)], values):
                 event(frame, tag, value)
             event(frame, 4001, cycle)
@@ -60,7 +73,8 @@ class Phase4ValidationTests(unittest.TestCase):
                 writer.writeheader()
                 writer.writerows(rows)
         (output / "perf_log.jsonl").write_text("\n".join(json.dumps(r) for r in perf), encoding="utf-8")
-        (output / "engine.log").write_text("[L1] fixture complete\n", encoding="utf-8")
+        message = "着色器变体已预编译（16 个顶点批变体和 8 个容器实例变体）" if instanced else "fixture complete"
+        (output / "engine.log").write_text(f"[L1] {message}\n", encoding="utf-8")
 
     def check(self, **kwargs):
         with tempfile.TemporaryDirectory(prefix="phase4-validator-") as folder:
@@ -71,6 +85,30 @@ class Phase4ValidationTests(unittest.TestCase):
     def test_wrong_capacity_attribution_is_rejected(self):
         with self.assertRaises(ValueError):
             self.check(wrong_breaks=True)
+
+    def test_mixed_workload_checks_quads_across_batch_strategies(self):
+        for batches in (3, 150):
+            with self.subTest(batches=batches):
+                self.assertEqual(self.check(case="mixed-layer", mixed_batches=batches)["gpu_ready"], 5)
+        with self.assertRaisesRegex(ValueError, "items"):
+            self.check(case="mixed-layer", mixed_items=4224)
+
+    @unittest.skipUnless(shutil.which("luajit"), "LuaJIT is required for the headless draw recorder")
+    def test_mixed_layer_draw_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder) / "work"
+            package = Path(folder) / "package"
+            for name in ("WagLib", "Lumi"):
+                (package / "Luminosa" / name).mkdir(parents=True)
+            (package / "LuaWAG.exe").touch()
+            run_phase4_render.stage_fixture(package, work, "mixed-layer", 1, 65)
+            subprocess.run([shutil.which("luajit"), Path(__file__).with_name("phase4_mixed_layer.lua").resolve()],
+                           cwd=work, check=True)
+
+    def test_instance_build_checks_actual_container_upload(self):
+        self.assertEqual(self.check(instanced=True)["gpu_ready"], 5)
+        with self.assertRaisesRegex(ValueError, "upload_bytes"):
+            self.check(instanced=True, upload=65534*108)
 
     def test_pause_that_never_resumes_is_rejected(self):
         with self.assertRaises(ValueError):

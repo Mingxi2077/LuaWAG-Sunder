@@ -150,6 +150,7 @@ const entry kEntries[] = {
     {"glDrawArraysInstanced", reinterpret_cast<generic_fn*>(&gl_api::draw_arrays_instanced)},
     {"glVertexAttribDivisor", reinterpret_cast<generic_fn*>(&gl_api::vertex_attrib_divisor)},
     {"glDrawElements", reinterpret_cast<generic_fn*>(&gl_api::draw_elements)},
+    {"glDrawElementsInstanced", reinterpret_cast<generic_fn*>(&gl_api::draw_elements_instanced)},
     {"glBlendFuncSeparate", reinterpret_cast<generic_fn*>(&gl_api::blend_func_separate)},
     {"glBlendEquationSeparate", reinterpret_cast<generic_fn*>(&gl_api::blend_equation_separate)},
 };
@@ -285,6 +286,7 @@ wag::draw::gl_api::pfn_draw_arrays wag::draw::gl_api::draw_arrays = nullptr;
 wag::draw::gl_api::pfn_draw_arrays_instanced wag::draw::gl_api::draw_arrays_instanced = nullptr;
 wag::draw::gl_api::pfn_vertex_attrib_divisor wag::draw::gl_api::vertex_attrib_divisor = nullptr;
 wag::draw::gl_api::pfn_draw_elements wag::draw::gl_api::draw_elements = nullptr;
+wag::draw::gl_api::pfn_draw_elements_instanced wag::draw::gl_api::draw_elements_instanced = nullptr;
 wag::draw::gl_api::pfn_blend_func_separate wag::draw::gl_api::blend_func_separate = nullptr;
 wag::draw::gl_api::pfn_blend_equation_separate wag::draw::gl_api::blend_equation_separate = nullptr;
 bool gl_api::loaded_ = false;

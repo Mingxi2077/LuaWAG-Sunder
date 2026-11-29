@@ -181,6 +181,8 @@ struct gl_api {
     using pfn_vertex_attrib_divisor = void (*)(uint_t index, uint_t divisor);
     using pfn_draw_elements = void (*)(enum_t mode, int_t count, enum_t type,
                                        const void* indices);
+    using pfn_draw_elements_instanced = void (*)(enum_t mode, int_t count, enum_t type,
+                                                 const void* indices, int_t instances);
     using pfn_blend_func_separate = void (*)(enum_t src_rgb, enum_t dst_rgb,
                                              enum_t src_alpha, enum_t dst_alpha);
     using pfn_blend_equation_separate = void (*)(enum_t mode_rgb,
@@ -330,6 +332,7 @@ struct gl_api {
     static pfn_draw_arrays_instanced draw_arrays_instanced;
     static pfn_vertex_attrib_divisor vertex_attrib_divisor;
     static pfn_draw_elements draw_elements;
+    static pfn_draw_elements_instanced draw_elements_instanced;
     static pfn_blend_func_separate blend_func_separate;
     static pfn_blend_equation_separate blend_equation_separate;
 

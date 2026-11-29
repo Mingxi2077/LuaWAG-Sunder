@@ -68,7 +68,7 @@ void run_collisions(engine& eng) {
     for (auto& r : reqs) {
         std::vector<container::handle> hits;
         if (r.k == collision_request::kind::pair) {
-            world.check(r.group_a, r.group_b, &collect, &hits);
+            world.check(r.group_a, r.group_b, &collect, &hits, reqs.size() == 1);
             st.candidates += world.candidate_count();
         } else {
             // Lua 统计按本轮条目数计候选；TRACE 扫描数取自查询，失效来源为零。

@@ -638,7 +638,6 @@ std::optional<gl_context> window::take_gl_context() {
 
 void window::present() {
 #if defined(WAG_HAVE_SDL3)
-    // vsync 默认关闭，因此本调用不阻塞。
     if (native_handle_ != nullptr) {
         [[maybe_unused]] const bool swapped = SDL_GL_SwapWindow(as_window(native_handle_));
 #if defined(WAG_DEVTOOLS_TRACE)

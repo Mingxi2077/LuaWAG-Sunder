@@ -4,7 +4,9 @@ One dict per main_logic stage, keyed by the render trace's process-wide cpu_fram
 The first CPU id may be any positive id; subsequent ids must be consecutive.
 logical_frame can repeat or restart. path is empty/check_one/pair/pause_drop.
 request_count is the incoming queue length. requests lists executed queries in order.
-request_scans sums actual visits (including filtered entries), hits counts pairs.
+unique_candidates counts all distinct broadphase pairs before group filtering.
+request_scans sums entries visited by queries. A lone pair can visit only its
+matching group pairs; pair requests sharing the full cache each visit all pairs.
 query_ns includes filtering, overlap tests and result collection. callback_ns covers
 call_collision, including Lua result-table setup. candidate_ns is paid once per grid.
 Skipped spans are None. Empty Main settles zero requests. Pause has dropped_requests and
@@ -80,7 +82,9 @@ def _decode(events, logical_frame):
             _, hits, call = take(CALLBACK_BEGIN)
             _, _, returned = take(CALLBACK_END)
             if kind == PAIR:
-                if sample["candidate_ns"] is None or scans != sample["unique_candidates"] or groups > 0xffff:
+                unique = sample["unique_candidates"]
+                if (sample["candidate_ns"] is None or groups > 0xffff or scans > unique
+                        or (count > 1 and scans != unique)):
                     raise ValueError(f"collision cycle {cpu}: pair query disagrees with candidate cache")
             elif building or groups > 0xff or scans not in (0, items):
                 raise ValueError(f"collision cycle {cpu}: inconsistent check_one query")

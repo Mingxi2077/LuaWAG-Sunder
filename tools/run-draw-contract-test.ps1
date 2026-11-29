@@ -59,6 +59,15 @@ void main() {
     frag = vec4(tint * coverage, 1.0);
 }
 "@
+$segmentFragment = @"
+#version 330 core
+in vec2 v_uv;
+uniform vec4 u_params;
+out vec4 frag;
+void main() {
+    frag = vec4(v_uv.x < 0.5 ? u_params.rgb : vec3(1.0) - u_params.rgb, 1.0);
+}
+"@
 $assets = @{
     "input_batch_inject.dll" = [IO.File]::ReadAllBytes((Join-Path (Split-Path (Resolve-Path -LiteralPath $ProbeExe)) 'input_batch_inject.dll'))
     "black.bmp" = New-SolidBmp 0 0 0
@@ -67,6 +76,7 @@ $assets = @{
     "green.bmp" = New-SolidBmp 0 255 0
     "light.vs" = [Text.Encoding]::ASCII.GetBytes($lightVertex)
     "light.fs" = [Text.Encoding]::ASCII.GetBytes($lightFragment)
+    "segment.fs" = [Text.Encoding]::ASCII.GetBytes($segmentFragment)
 }
 $diagRoot = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
 $priorDiag = $env:WAG_DRAW_CONTRACT_DIAGNOSTICS
@@ -92,6 +102,11 @@ $errors = @($run.Lines -cmatch '^\[L2\]\[[^]]+\]\[error\]')
 $failed = @($run.Lines -cmatch '^\[L\d+\]\[[^]]+\]\[draw-contract\] FAIL\b')
 $observed = @($run.Lines -cmatch '^\[L1\]\[[^]]+\]\[draw-contract\] PASS ')
 $expectedNames = @(
+    "sprite sampler bindings restored", "first sprite texture", "second sprite uses unit zero sampler",
+    "sprite samplers exclude scene write texture",
+    "segment initial mul", "segment add variant", "segment returned mul", "segment mul after custom",
+    "custom wide left UV", "custom wide right UV", "custom narrow left params", "custom narrow right UV",
+    "foreign VAO kept its EBO", "foreign EBO sentinel intact", "foreign VBO sentinel intact",
     "active lights before sleep", "idle sleep records zero work", "rejected sleep commit generated no primitives",
     "rejected sleep commit left counters unchanged", "rejected sleep commit retained light",
     "restored frame generated primitives", "restored frame counted only legal light work",
@@ -123,6 +138,7 @@ $expectedNames = @(
     "linear red edge", "linear blue edge", "letterbox corner copy upper", "letterbox corner copy lower",
     "stretch corner source upper", "stretch corner source lower", "stretch corner copy upper", "stretch corner copy lower",
     "uncaptured live upper bar", "unrequested frame retains previous output", "cold mask returns to scene",
+    "mask preserves script alpha over blue", "mask preserves container alpha over blue",
     "cold self_only member", "cold self_only nonmember", "warm mask returns to scene", "different spaces member",
     "different spaces nonmember", "no light at doubled x", "render-hook crop returns to scene",
     "draw after render-hook crop", "present preserves disabled blend", "present preserves enabled blend",
@@ -134,6 +150,9 @@ $expectedNames = @(
     "container before cut strip", "container after cut wins", "container after cut strip", "reuse destination initially empty",
     "retired slot old position clear", "reused slot next frame visible",
     "logic emit left no queued tile", "render emit drew moved tile",
+    "rotated container mask tip", "rotated container mask exterior", "transparent container red blue red",
+    "sorted same texture container tint", "sorted same texture exposed strip", "container after earlier script",
+    "tied script after container", "mixed batch retains container prefix",
     "shutdown cleared window", "shutdown cleared render context"
 )
 $names = @($observed -creplace '^\[L1\]\[[^]]+\]\[draw-contract\] PASS (.+?) \| .+$', '$1')

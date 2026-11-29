@@ -20,7 +20,7 @@ BENCH = Path(__file__).resolve().parent
 CASES = {"empty": 0, "sorted": 65534, "reverse": 65534,
          "shuffled": 65534, "small-shuffled": 2048, "large-shuffled": 262136, "large-sorted": 262136,
          "texture-blocks": 4096, "texture-alternate": 4096,
-         "blend-blocks": 4096, "blend-alternate": 4096, "light-bands": 0, "pause": 2049}
+         "blend-blocks": 4096, "blend-alternate": 4096, "light-bands": 0, "pause": 2049, "mixed-layer": 0}
 # A diagnostic light shader measures pass boundaries, not a project's lighting quality/cost.
 LIGHT_VS = """#version 330 core
 layout(location=0) in vec2 corner;
@@ -78,6 +78,8 @@ def expected_z_order(case):
 
 
 def check_spawn_order(output, case, historical):
+    if case == "mixed-layer":
+        return "not-applicable"  # Script quads only, no container spawns.
     path = output / "render-input.csv"
     if not path.is_file():
         if historical:
@@ -132,20 +134,34 @@ def checked_light_trace(rows):
         yield row
 
 
+def scene_items(case):
+    if case == "mixed-layer":
+        return 1 + 2048 + 2048 + 128  # Background, atlas, particles, translucent overlays.
+    return 3 if case == "light-bands" else CASES[case]
+
+
+def stage_fixture(package, work, case, warmup, total):
+    source = (f'local kind,count,warmup,total="{case}",{CASES[case]},{warmup},{total}\n'
+              + (BENCH / "phase4_render.lua").read_text(encoding="utf-8"))
+    stage_package(package, work, source)
+    project = work / "Luminosa/Project"
+    (project / "white.bmp").write_bytes(bmp(255, 255, 255))
+    if case == "mixed-layer":
+        shutil.copytree(BENCH / "mixed_layer", project / "mixed_layer")
+        (project / "black.bmp").write_bytes(bmp(0, 0, 0))
+    else:
+        (project / "blue.bmp").write_bytes(bmp(0, 0, 255))
+        (project / "light.vs").write_text(LIGHT_VS, encoding="ascii")
+        (project / "light.fs").write_text(LIGHT_FS, encoding="ascii")
+
+
 def launch(package, output, case, warmup, samples, drain):
     total = warmup + samples + drain
     if case == "pause" and total < warmup + 6:
         raise ValueError("pause workload needs a frame after resume (samples + drain >= 6)")
-    source = (f'local kind,count,warmup,total="{case}",{CASES[case]},{warmup},{total}\n'
-              + (BENCH / "phase4_render.lua").read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(prefix="luawag-phase4-") as folder:
         work = Path(folder)
-        stage_package(package, work, source)
-        project = work / "Luminosa/Project"
-        (project / "white.bmp").write_bytes(bmp(255, 255, 255))
-        (project / "blue.bmp").write_bytes(bmp(0, 0, 255))
-        (project / "light.vs").write_text(LIGHT_VS, encoding="ascii")
-        (project / "light.fs").write_text(LIGHT_FS, encoding="ascii")
+        stage_fixture(package, work, case, warmup, total)
         env = os.environ.copy()
         for name in list(env):
             if name.startswith("WAG_") and (name.endswith("_SELFTEST") or name.startswith("WAG_PROBE_")):
@@ -181,11 +197,19 @@ def validate(output, case, warmup, samples, drain, *, historical=False):
     total = warmup + samples + drain
     expect((len(frames), len(scene), len(perf)), (total, total, total), "complete CPU cycles")
     count = CASES[case]
-    items = 3 if case == "light-bands" else count
-    batches = (3 if case == "light-bands" else count if "alternate" in case else (count+2047)//2048)
-    state = count-1 if "alternate" in case else 1 if "blocks" in case else 0
-    capacity = (batches-1) if count and state == 0 else 0
-    segment_end = 3 if case == "light-bands" else int(count > 0)
+    items = scene_items(case)
+    light = case == "light-bands"
+    expected = dict(items=items, selected_commits=2 if light else 0, empty_commits=int(light), mask_passes=int(light))
+    # For the mixed scene, batching and upload size are measurements of how the renderer handles these quads.
+    if case != "mixed-layer":
+        instanced = any("着色器变体已预编译" in line and "个容器实例变体" in line for line in lines)
+        bytes_per_item = 52 if instanced and not light else 108
+        batches = 3 if light else count if "alternate" in case else (count+2047)//2048
+        state = count-1 if "alternate" in case else 1 if "blocks" in case else 0
+        expected.update(batches=batches, upload_bytes=items*bytes_per_item, state_breaks=state,
+                        capacity_breaks=batches-1 if count and state == 0 else 0,
+                        segment_end_breaks=3 if light else int(count > 0), texture_breaks=state if "texture" in case else 0,
+                        blend_breaks=state if "blend" in case else 0)
     for i, (frame, fixture, diag) in enumerate(zip(frames, scene, perf), 1):
         expect(frame["cpu_frame"], i, "source CPU cycle")
         expect(int(fixture["cpu_frame"]), i, "fixture CPU cycle")
@@ -193,21 +217,17 @@ def validate(output, case, warmup, samples, drain, *, historical=False):
         logical = i - min(max(i - (warmup + 2), 0), 3) if case == "pause" else i
         expect(frame["logical_frame"], logical, "pause/freeze/resume progression")
         expect(diag["frame"], frame["logical_frame"], "diagnostic logical frame")
-        for key, value in (("items", items), ("batches", batches), ("upload_bytes", items*108),
-                           ("state_breaks", state), ("texture_breaks", state if "texture" in case else 0),
-                           ("capacity_breaks", capacity), ("segment_end_breaks", segment_end),
-                           ("blend_breaks", state if "blend" in case else 0),
-                           ("selected_commits", 2 if case == "light-bands" else 0),
-                           ("empty_commits", int(case == "light-bands")),
-                           ("mask_passes", int(case == "light-bands"))):
+        for key, value in expected.items():
             expect(frame[key], value, f"cycle {i} {key}")
-        expect(diag["draw_calls"], batches, "diagnostic regular batches")
+        expect(diag["draw_calls"], frame["batches"], "diagnostic regular batches")
+        if items and not frame["batches"]:
+            raise ValueError(f"cycle {i}: missing draw batches")
         expect(diag["containers"], count, "live containers")
         if i > warmup:
             expect(tuple(int(fixture[k]) for k in ("output_w", "output_h", "frame_w", "frame_h")),
                    (640, 360, 640, 360), "stable render/output geometry")
         frame["frame_ms"] = diag["frame_ms"]
-        if case != "reverse" and "shuffled" not in case:
+        if case not in ("reverse", "mixed-layer") and "shuffled" not in case:
             expect(frame["sort_us"], 0, "ordered input does not sort")
         if case == "light-bands":
             expect(diag["light_lights"], 1, "max selected light count")

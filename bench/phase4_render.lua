@@ -2,12 +2,18 @@
 local draw, light, c = wag.draw, wag.light, wag.container
 local white, blue, step = nil, nil, 0
 local rows = {}
+local mixed = kind == "mixed-layer" and require("Project.mixed_layer.scene")
+if mixed then MainFrameFunc = mixed.update end
 function GameInit()
     wag.space.set_window_size(640, 360)
     wag.space.set_render_size(640, 360)
     wag.space.set_viewport {render={l=0,b=0,w=640,h=360},strategy="stretch"}
     wag.time.set_target_fps(60)
     white = wag.image.load_from_file("white", "Luminosa/Project/white.bmp")
+    if mixed then
+        mixed.init(white)
+        return
+    end
     blue = wag.image.load_from_file("blue", "Luminosa/Project/blue.bmp")
     if kind == "light-bands" then light.load_shader("Luminosa/Project") end
     c.register_class(1, {})
@@ -50,7 +56,7 @@ function ExtFrameFunc()
 end
 
 local function render(info)
-    draw.emit_containers()
+    if mixed then mixed.render() else draw.emit_containers() end
     if kind == "light-bands" then
         light.band {id="empty",from=99,to=99}
         for i, reach in ipairs({"below", "self_only"}) do

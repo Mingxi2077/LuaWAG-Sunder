@@ -63,6 +63,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <iterator> // std::size
 #include <limits>   // std::numeric_limits（冻结画面的 layer 取最小值）
 #include <utility>  // std::swap（staged → frozen 是一次交换）
 #include <cmath>
@@ -209,17 +210,31 @@ bool clamp_uv_or_defect(vertex& vtx, double tex_w, double tex_h,
 // 【GLSL 源码刻意不写注释】驱动对非 ASCII 的源码注释没有保证，
 // 所以关于它的一切说明都放在这外面的 C++ 注释里。
 // -----------------------------------------------------------------------------
-constexpr char kVertexShaderSource[] = R"GLSL(#version 330 core
+constexpr char kVertexShaderSource[] = R"GLSL(
+#ifdef CONTAINER_INSTANCE
+layout(location = 0) in vec4 a_top;
+layout(location = 1) in vec4 a_bottom;
+layout(location = 2) in vec4 a_uv_rect;
+layout(location = 3) in vec4 a_color;
+#else
 in vec2 a_pos;
 in vec2 a_uv;
 in vec4 a_color;
 in float a_z;
+#endif
 uniform mat3 u_pixel_to_ndc;
 uniform vec2 u_tex_inv_size;
 out vec2 v_uv;
 out vec4 v_color;
 out float v_dist;
 void main() {
+#ifdef CONTAINER_INSTANCE
+    vec4 pair_xy = gl_VertexID < 2 ? a_top : a_bottom;
+    vec2 a_pos = (gl_VertexID & 1) == 0 ? pair_xy.xy : pair_xy.zw;
+    vec2 a_uv = vec2((gl_VertexID == 1 || gl_VertexID == 2) ? a_uv_rect.z : a_uv_rect.x,
+                     gl_VertexID >= 2 ? a_uv_rect.w : a_uv_rect.y);
+    const float a_z = 0.0;
+#endif
     vec3 p = u_pixel_to_ndc * vec3(a_pos, 1.0);
     gl_Position = vec4(p.xy, 0.0, 1.0);
     v_uv = a_uv * u_tex_inv_size;
@@ -537,9 +552,7 @@ bool parse_vertex_color(const char* name, vertex_color_mode& out) noexcept {
 // 【为什么 alpha 通道不跟着表走】表里只定义了 RGB 的因子对；
 // 让 alpha 也走 Sub/RevSub 会把帧缓冲 alpha 弄成负值或清零，
 // 而画布/快照/将来的后处理要用它 ⇒ alpha 固定 (ONE, ONE_MINUS_SRC_ALPHA) + ADD。
-// 【为什么每次 flush 都重设】不做"变了才设"的缓存：GL 状态显式重设是几纳秒的事，
-// 而"缓存失效时忘了重设"是静默错（整帧用错混合）。
-// 与"每张纹理都显式设 clamp"是同一条理由。
+// 段首与自定义程序屏障后显式重设；只有段内连续内建提交才沿用已绑定状态。
 // =============================================================================
 #if defined(WAG_HAVE_SDL3)
 namespace {
@@ -597,6 +610,17 @@ bool renderer::adopt_context(platform::gl_context ctx) {
 
 void renderer::destroy_context() {
 #if defined(WAG_HAVE_SDL3)
+    // GL 对象名属于创建它的上下文；其他上下文当前绑定时，由 SDL 销毁原上下文回收。
+    if (ctx_.is_valid() && gl_api::loaded() && SDL_GL_GetCurrentContext() == ctx_.handle) {
+        gl_api::delete_vertex_arrays(1, &instance_vao_);
+        gl_api::delete_buffers(1, &instance_vbo_);
+        gl_api::delete_buffers(1, &instance_ibo_);
+        for (const auto& program : container_programs_) {
+            if (program.id != 0) gl_api::delete_program(program.id);
+        }
+    }
+    instance_vao_ = instance_vbo_ = instance_ibo_ = 0;
+    for (auto& program : container_programs_) program = {};
     if (ctx_.is_valid() && !SDL_GL_DestroyContext(static_cast<SDL_GLContext>(ctx_.handle))) {
         log::warn("draw", log::format("销毁图形上下文失败", SDL_GetError()));
     }
@@ -613,6 +637,7 @@ void renderer::reset_for_reload() noexcept {
  // 不做 GPU 操作；下一帧 begin_frame 会重新设 viewport/矩阵。
     draw_items_.clear();
     frame_vertices_.clear();
+    frame_instances_.clear();
     batch_vertex_count_ = 0;
     batch_index_count_ = 0;
     state_ = draw_state_override{};
@@ -796,7 +821,7 @@ void renderer::end_frame_(std::optional<bool>* blend_for_present) {
  // 把换缓冲放在这里会让"谁负责呈现"有两个答案。
 #if defined(WAG_HAVE_SDL3)
     sort_and_emit_draws_(blend_for_present);
-    flush_batch_();
+    flush_batch_(nullptr);
     render_light_pass_(); // 未 commit 的光：帧末按默认单带走一次
  // 【探针的调用点已移到阶段 12（快照之后）】见 frame.cpp 的 stage_present
 #else
@@ -1538,8 +1563,12 @@ void renderer::init_gl_resources_() {
  // 【为什么预编译而不做运行期分支】："第一次切到某效果时掉帧"
  // 是 STG 里最难查的一类抖动 ⇒ 宁可启动多花几十毫秒。
  // 【顶点着色器只编译一次】所有变体共用同一份顶点着色器（变体只在片元侧）。
-    const gl_api::uint_t vs =
-        compile_stage(gl_api::vertex_shader, kVertexShaderSource, "顶点着色器");
+    const std::string version = "#version 330 core\n";
+    const auto vs = compile_stage(gl_api::vertex_shader,
+                                  (version + kVertexShaderSource).c_str(), "顶点着色器");
+    const auto instance_vs = compile_stage(gl_api::vertex_shader,
+        (version + "#define CONTAINER_INSTANCE\n" + kVertexShaderSource).c_str(),
+        "容器实例顶点着色器");
 
     for (std::size_t m = 0; m < vertex_color_count; ++m) {
         const vertex_color_mode vc = static_cast<vertex_color_mode>(m);
@@ -1569,11 +1598,23 @@ void renderer::init_gl_resources_() {
                     compile_stage(gl_api::fragment_shader, fs_src.c_str(), label);
                 programs_[variant_index(vc, t, fog_on)] =
                     link_stage(vs, fs, true);
+                if (!fog_on) {
+                    auto& program = container_programs_[m * tex_alpha_count + a];
+                    program.id = link_stage(instance_vs, fs);
+                    program.pixel_to_ndc = gl_api::get_uniform_location(program.id, "u_pixel_to_ndc");
+                    program.tex_inv_size = gl_api::get_uniform_location(program.id, "u_tex_inv_size");
+                    if (program.pixel_to_ndc < 0 ||
+                        (variant_needs_tex_inv_size(vc, t) && program.tex_inv_size < 0)) {
+                        destroy_context();
+                        fail_internal(std::string("容器实例程序缺少 uniform：") + label);
+                    }
+                }
  // 链接完成后阶段对象不再有用（程序已持有它们的产物），删掉防泄漏。
                 gl_api::delete_shader(fs);
             }
         }
     }
+    gl_api::delete_shader(instance_vs);
     gl_api::delete_shader(vs);
 
  // ---- 变体账写进日志（："启动时预编译 + 写进日志"）----
@@ -1581,9 +1622,9 @@ void renderer::init_gl_resources_() {
         char detail[160];
         static_cast<void>(std::snprintf(
             detail, sizeof(detail),
-            "已编译 %zu 个着色器变体（顶点色 ×%zu × 纹理 alpha ×%zu × 雾 ×%zu）",
+            "已编译 %zu 个顶点批变体（顶点色 ×%zu × 纹理 alpha ×%zu × 雾 ×%zu）和 %zu 个容器实例变体",
             pipeline_variant_count, vertex_color_count, tex_alpha_count,
-            fog_count));
+            fog_count, std::size(container_programs_)));
         log::record("draw", log::format("着色器变体已预编译", detail));
     }
 
@@ -1593,10 +1634,8 @@ void renderer::init_gl_resources_() {
  // 现在改由 `set_shader_probe_dir()` 收下 **Lua 给的目录**，
  // 并在**首次绘制时**才建程序（那时脚本已经跑过）。
 
- // ---- 属性与 uniform 位置：链接后**查询**，不用 layout(location) ----
- // 【为什么查询】显式 location（GLSL 的 layout qualifiers）要到 GL 4.3
- // 才进核心（ARB_explicit_attrib_location），严格 3.3 上下文上不保证
- // 可用 ⇒ 查询是零依赖的写法。
+ // 顶点属性共用固定位置；GLSL 3.30 支持实例着色器的显式顶点输入位置。
+ // 每个程序的 uniform 位置在链接后分别查询。
  // 【名字的一致性】这里的字符串必须与上面 GLSL 源码里的 in/uniform 同名
  // —— 取不到（返回 -1）⇒ 引擎内部错误（两处源码名字对不上），
  // 绝不静默继续（缺属性的顶点数据是未定义行为）。
@@ -1703,13 +1742,42 @@ void renderer::init_gl_resources_() {
  // ---- VAO / VBO 与属性布局 ----
  // 【布局 = renderer::vertex 本体】stride = sizeof(vertex)；
  // 四个属性：位置(x,y) / 纹理(u,v) / 颜色(4 字节归一化) / 距离(z，雾用)。
+    gl_api::gen_vertex_arrays(1, &instance_vao_);
+    gl_api::gen_buffers(1, &instance_vbo_);
+    gl_api::gen_buffers(1, &instance_ibo_);
+    gl_api::bind_vertex_array(instance_vao_);
+    gl_api::bind_buffer(gl_api::element_array_buffer, instance_ibo_);
+    gl_api::buffer_data(gl_api::element_array_buffer, sizeof(container_indices_),
+                        container_indices_, GL_STATIC_DRAW);
+    gl_api::bind_buffer(gl_api::array_buffer, instance_vbo_);
+    const auto instance_attribute = [](gl_api::uint_t index, gl_api::enum_t type,
+                                       bool normalized, std::size_t offset) {
+        gl_api::vertex_attrib_pointer(index, 4, type, normalized, sizeof(container_instance),
+                                      reinterpret_cast<const void*>(offset));
+        gl_api::enable_vertex_attrib_array(index);
+        gl_api::vertex_attrib_divisor(index, 1);
+    };
+    instance_attribute(0, GL_FLOAT, false, offsetof(container_instance, corners));
+    instance_attribute(1, GL_FLOAT, false, offsetof(container_instance, corners) + 4 * sizeof(float));
+    instance_attribute(2, GL_FLOAT, false, offsetof(container_instance, uv));
+    instance_attribute(3, GL_UNSIGNED_BYTE, true, offsetof(container_instance, color));
+    const auto init_error = gl_api::get_error();
+    if (init_error != gl_api::no_error || !instance_vao_ || !instance_vbo_ || !instance_ibo_) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail),
+                      "GL 资源初始化失败（error=0x%X，实例 VAO=%u VBO=%u IBO=%u）",
+                      init_error, instance_vao_, instance_vbo_, instance_ibo_);
+        destroy_context();
+        fail_internal(detail);
+    }
+
     gl_api::gen_vertex_arrays(1, &vao_);
     gl_api::gen_buffers(1, &vbo_);
     gl_api::gen_buffers(1, &ibo_);
     gl_api::bind_vertex_array(vao_);
     gl_api::bind_buffer(gl_api::array_buffer, vbo_);
  // 索引缓冲也挂在 VAO 上（ELEMENT_ARRAY_BUFFER 的绑定属于 VAO 状态）；
- // 每次 flush 会显式再绑一次并整包上传（orphaning），这里的绑定只是初值。
+ // 提交段首会显式再绑定，仍按批整包上传；这里的绑定只是初值。
     gl_api::bind_buffer(gl_api::element_array_buffer, ibo_);
 
  // 偏移量与 vertex 字段的对齐关系靠这一条编译期事实钉住：
@@ -1778,7 +1846,8 @@ void renderer::collect_primitive_(const vertex* gpu, std::size_t count,
     const std::uint32_t begin = static_cast<std::uint32_t>(frame_vertices_.size());
     frame_vertices_.insert(frame_vertices_.end(), gpu, gpu + count);
 
-    draw_item item;
+    const auto sequence = ++creation_counter_;
+    auto& item = draw_items_.emplace_back();
     item.stage = collect_stage_;
     item.source = 1; // 脚本绘制（容器来源随容器批加入，值 0）
     item.topology = 0; // 扇形
@@ -1803,8 +1872,7 @@ void renderer::collect_primitive_(const vertex* gpu, std::size_t count,
     for (int k = 0; k < 4; ++k) {
         item.params[k] = state_.params[k];
     }
-    item.sequence = ++creation_counter_;
-    draw_items_.push_back(item);
+    item.sequence = sequence;
     ++stat_primitives_;
 }
 
@@ -1848,6 +1916,30 @@ void renderer::collect_triangles_(const vertex* gpu, std::size_t count,
 // =============================================================================
 // 排序 + 发射（end_frame）—— 批缓冲此时退为"发射目标"
 // =============================================================================
+
+// 只在本次发射段的连续内建提交之间有效。
+struct renderer::submitted_batch_state {
+    bool known = false;
+    gl_api::uint_t program = 0;
+    blend_state blend = blend_state::normal;
+    gl_api::uint_t vao = 0;
+};
+
+void renderer::container_instance::expand(vertex* dst) const noexcept {
+    for (int i = 0; i < 4; ++i) {
+        dst[i] = {corners[i][0], corners[i][1], 0.0f,
+                  uv[(i == 1 || i == 2) ? 2 : 0], uv[i >= 2 ? 3 : 1], color};
+    }
+}
+
+void renderer::append_container_quad_(std::uint32_t index) {
+    const auto base = static_cast<std::uint16_t>(batch_vertex_count_);
+    frame_instances_[index].expand(batch_buffer_ + base);
+    for (const auto corner : container_indices_) {
+        batch_indices_[batch_index_count_++] = static_cast<std::uint16_t>(base + corner);
+    }
+    batch_vertex_count_ += 4;
+}
 
 void renderer::sort_and_emit_draws_(std::optional<bool>* blend_for_present) {
  // ---- 按完整排序键排序（创建序保证同键项顺序确定）----
@@ -1938,6 +2030,28 @@ void renderer::sort_and_emit_draws_(std::optional<bool>* blend_for_present) {
     }
 
 
+    submitted_batch_state submitted{};
+    // 先保留批首的容器项。同状态脚本项加入时，再把整个前缀展开进原有索引批。
+    const draw_item* container_prefix = nullptr;
+    const auto flush = [&] {
+        const container_instance* instances = nullptr;
+        if (container_prefix != nullptr) {
+            if (already_sorted) {
+                // 两个队列都保留收集顺序，此批可直接使用连续实例。
+                instances = frame_instances_.data() + container_prefix->vertex_begin;
+            } else {
+                const auto count = batch_vertex_count_ / 4;
+                sorted_instances_.clear();
+                sorted_instances_.reserve(count);
+                for (std::size_t i = 0; i < count; ++i) {
+                    sorted_instances_.push_back(frame_instances_[container_prefix[i].vertex_begin]);
+                }
+                instances = sorted_instances_.data();
+            }
+        }
+        flush_batch_(&submitted, instances);
+        container_prefix = nullptr;
+    };
     for (const draw_item& item : draw_items_) {
  // ---- 触发②：纹理或混合状态变了 ⇒ 先把攒的送走，再换状态 ----
  // 【为什么必须在 append 之前】批缓冲里所有顶点共用一套采样器状态 + 混合状态。
@@ -1977,7 +2091,7 @@ void renderer::sort_and_emit_draws_(std::optional<bool>* blend_for_present) {
             render_trace::count_state_break(tex_changed, blend_changed, alpha_changed, vcolor_changed,
                                             fog_changed, shader_changed, params_changed, inv_changed);
 #endif
-            flush_batch_();
+            flush();
         }
  // 【为什么状态更新在 if 外面】缓冲区为空时不必 flush 一个空批，
  // 但**状态仍然必须更新** —— 否则下一项会带着旧状态入批（那是最坏的一类静默错）。
@@ -2020,7 +2134,25 @@ void renderer::sort_and_emit_draws_(std::optional<bool>* blend_for_present) {
                 render_trace::count(render_trace::counter::capacity_breaks);
             }
 #endif
-            flush_batch_();
+            flush();
+        }
+
+        if (item.source == 0) {
+            if (container_prefix != nullptr || batch_vertex_count_ == 0) {
+                if (container_prefix == nullptr) container_prefix = &item;
+                batch_vertex_count_ += item.vertex_count;
+                batch_index_count_ += item.index_count;
+            } else {
+                append_container_quad_(item.vertex_begin);
+            }
+            continue;
+        }
+        if (container_prefix != nullptr) {
+            batch_vertex_count_ = batch_index_count_ = 0;
+            for (auto p = container_prefix; p != &item; ++p) {
+                append_container_quad_(p->vertex_begin);
+            }
+            container_prefix = nullptr;
         }
 
         const std::uint16_t base = static_cast<std::uint16_t>(batch_vertex_count_);
@@ -2057,13 +2189,15 @@ void renderer::sort_and_emit_draws_(std::optional<bool>* blend_for_present) {
         render_trace::count(render_trace::counter::segment_end_breaks);
     }
 #endif
-    flush_batch_(); // 触发③：帧末（把最后一批送走）
+    flush();
 
     draw_items_.clear();
     frame_vertices_.clear();
+    frame_instances_.clear();
 }
 
-void renderer::flush_batch_() {
+void renderer::flush_batch_(submitted_batch_state* submitted,
+                            const container_instance* instances) {
  // 【空缓冲不是 flush】没有发生提交 ⇒ 不计数（否则统计在说谎）。
     if (batch_index_count_ == 0) {
         return;
@@ -2072,6 +2206,7 @@ void renderer::flush_batch_() {
     render_trace::cpu_scope submit_timing(render_trace::timer::submit);
     render_trace::count(render_trace::counter::batches);
     render_trace::count(render_trace::counter::upload_bytes,
+                        instances != nullptr ? batch_vertex_count_ / 4 * sizeof(*instances) :
                         batch_vertex_count_ * sizeof(vertex) +
                         batch_index_count_ * sizeof(std::uint16_t));
 #endif
@@ -2100,12 +2235,22 @@ void renderer::flush_batch_() {
                           pending_shader_)) +
                       "）—— 不应发生：program 应活到帧末");
     }
-    if (cs != nullptr) {
-        gl_api::use_program(cs->program);
-    } else {
-        gl_api::use_program(programs_[vi]);
+    if (cs != nullptr && submitted != nullptr) {
+        submitted->known = false;
+        submitted = nullptr; // 自定义程序前后都不能沿用这份状态。
     }
-    gl_api::bind_vertex_array(vao_);
+    const bool rebind = submitted == nullptr || !submitted->known;
+    const auto* instance_program = instances != nullptr ? &container_programs_[vi / fog_count] : nullptr;
+    const auto program = instance_program != nullptr ? instance_program->id :
+                         cs != nullptr ? cs->program : programs_[vi];
+    if (rebind || submitted->program != program) {
+        gl_api::use_program(program);
+    }
+    const auto vao = instances != nullptr ? instance_vao_ : vao_;
+    const bool bind_geometry = rebind || submitted->vao != vao;
+    if (bind_geometry) {
+        gl_api::bind_vertex_array(vao);
+    }
  // 【纹理 = 批状态的一员】发射时绑的是 `pending_tex_`（白纹理是它的兜底初值）。
  // 触发②（纹理变化就 flush）在 `sort_and_emit_draws_` 里判；
  // 这里只负责"把当前这套状态送走"。
@@ -2143,23 +2288,26 @@ void renderer::flush_batch_() {
                 (pending_inv_size_[1] > 0.0f) ? (1.0f / pending_inv_size_[1]) : 1.0f);
         }
     } else {
-        gl_api::uniform_matrix_3fv(uniform_pixel_to_ndc_[vi], 1,
+        const auto matrix = instance_program != nullptr ? instance_program->pixel_to_ndc :
+                                                         uniform_pixel_to_ndc_[vi];
+        const auto inv_size = instance_program != nullptr ? instance_program->tex_inv_size :
+                                                           uniform_tex_inv_size_[vi];
+        gl_api::uniform_matrix_3fv(matrix, 1,
                                    0 /* GL_FALSE：矩阵已是列主序，不转置 */,
                                    pixel_to_ndc_);
  // 【UV 归一化的那一半】顶点的 `u,v` 是像素 ⇒ 这里把"尺寸的倒数"送上去，
  // 顶点着色器做乘法。详见文件上方"UV 的单位链"那段。
-        if (uniform_tex_inv_size_[vi] >= 0) {
-            gl_api::uniform_2f(uniform_tex_inv_size_[vi], pending_inv_size_[0],
+        if (inv_size >= 0) {
+            gl_api::uniform_2f(inv_size, pending_inv_size_[0],
                                pending_inv_size_[1]);
         }
     }
  // 【混合状态 = 批状态的一员（2026-10-18 落地）】
  // 触发②（混合变化就 flush）在 `sort_and_emit_draws_` 里判；
  // 这里只负责"把当前这套状态送走"。
- // ⚠️ 每次 flush 都重设一遍（不做"变了才设"的缓存）：GL 状态的显式重设是
- // 几纳秒的事，而"缓存失效时忘了重设"是静默错（整帧用错混合）。
- // ⇒ 这条选择与"采样器 clamp 每张纹理都显式设"同一条理由。
-    apply_blend_state_(pending_blend_);
+    if (rebind || submitted->blend != pending_blend_) {
+        apply_blend_state_(pending_blend_);
+    }
  // 【雾 = 批状态的一员（2026-10-18 落地）】
  // 启用位决定用哪个程序（已在上面 vi 里体现）；其余四个参数走 uniform。
  // ⚠️ **只在有雾变体里设**：无雾变体没有这三个 uniform（location = -1），
@@ -2178,16 +2326,26 @@ void renderer::flush_batch_() {
  // 顶点与索引整包上传（GL_STREAM_DRAW 的语义即"每次写入、draw 几次就丢"）。
  // 【纹理已落地（2026-10-18）】每次 flush 绑的是 `pending_tex_`（白纹理兜底）；
  // "页"这一维随**纹理数组**那批接入（那时 `u_texture` 会变成数组采样器）。
-    gl_api::bind_buffer(gl_api::array_buffer, vbo_);
-    gl_api::buffer_data(gl_api::array_buffer,
-                        static_cast<gl_api::sizeiptr_t>(batch_vertex_count_ *
-                                                        sizeof(vertex)),
-                        batch_buffer_, gl_api::stream_draw);
-    gl_api::bind_buffer(gl_api::element_array_buffer, ibo_);
-    gl_api::buffer_data(gl_api::element_array_buffer,
-                        static_cast<gl_api::sizeiptr_t>(batch_index_count_ *
-                                                        sizeof(std::uint16_t)),
-                        batch_indices_, gl_api::stream_draw);
+    if (bind_geometry) {
+        gl_api::bind_buffer(gl_api::array_buffer, instances != nullptr ? instance_vbo_ : vbo_);
+    }
+    if (instances != nullptr) {
+        gl_api::buffer_data(gl_api::array_buffer,
+                            static_cast<gl_api::sizeiptr_t>(batch_vertex_count_ / 4 * sizeof(*instances)),
+                            instances, gl_api::stream_draw);
+    } else {
+        gl_api::buffer_data(gl_api::array_buffer,
+                            static_cast<gl_api::sizeiptr_t>(batch_vertex_count_ * sizeof(vertex)),
+                            batch_buffer_, gl_api::stream_draw);
+    }
+    if (bind_geometry) {
+        gl_api::bind_buffer(gl_api::element_array_buffer, instances != nullptr ? instance_ibo_ : ibo_);
+    }
+    if (instances == nullptr) {
+        gl_api::buffer_data(gl_api::element_array_buffer,
+                            static_cast<gl_api::sizeiptr_t>(batch_index_count_ * sizeof(std::uint16_t)),
+                            batch_indices_, gl_api::stream_draw);
+    }
  // 【自定义着色器：这一批可能覆盖整帧（含信箱边）】
  // ⚠️ 只关 scissor 不够：**glViewport** 也被 begin_frame 设成了渲染盒，
  // 视口之外的片元直接被裁掉 ⇒ 实测症状是"只有盒子中间那块是红的，四角全黑"。
@@ -2199,8 +2357,14 @@ void renderer::flush_batch_() {
                    static_cast<int>(frame_pixel_[1]));
         glDisable(GL_SCISSOR_TEST);
     }
-    gl_api::draw_elements(GL_TRIANGLES, static_cast<gl_api::int_t>(batch_index_count_),
-                          gl_api::unsigned_short, nullptr);
+    if (instances != nullptr) {
+        gl_api::draw_elements_instanced(GL_TRIANGLES, std::size(container_indices_),
+                                       gl_api::unsigned_short, nullptr,
+                                       static_cast<gl_api::int_t>(batch_vertex_count_ / 4));
+    } else {
+        gl_api::draw_elements(GL_TRIANGLES, static_cast<gl_api::int_t>(batch_index_count_),
+                              gl_api::unsigned_short, nullptr);
+    }
     if (full_frame_batch) {
         glViewport(static_cast<int>(frame_box_[0]), static_cast<int>(frame_box_[1]),
                    static_cast<int>(frame_box_[2]), static_cast<int>(frame_box_[3]));
@@ -2211,6 +2375,9 @@ void renderer::flush_batch_() {
     ++stat_flushes_;
     stat_vertices_ += batch_vertex_count_;
 
+    if (submitted != nullptr) {
+        *submitted = {true, program, pending_blend_, vao};
+    }
     batch_vertex_count_ = 0;
     batch_index_count_ = 0;
 }
@@ -3082,7 +3249,7 @@ bool renderer::image_texture_(std::uint64_t handle, gl_api::uint_t& tex,
     return false;
 }
 
-void renderer::flush_batch_() {}
+void renderer::flush_batch_(submitted_batch_state*, const container_instance*) {}
 
 void renderer::capture_staged_snapshot() {}
 
@@ -3440,25 +3607,20 @@ void renderer::draw_container_quad(std::uint64_t image, std::uint32_t frame,
     if (sy < 0.0) {
         std::swap(v0, v1);
     }
-    const double uu[4] = {u0, u1, u1, u0};
-    const double vv[4] = {v0, v0, v1, v1};
-
-    vertex quad[4];
+    const auto begin = static_cast<std::uint32_t>(frame_instances_.size());
+    container_instance instance;
     for (int i = 0; i < 4; ++i) {
         const double wx = cx + ox[i] * cr - oy[i] * sr;
         const double wy = cy + ox[i] * sr + oy[i] * cr;
-        quad[i].x = static_cast<float>(transform_.apply_x(wx, wy));
-        quad[i].y = static_cast<float>(transform_.apply_y(wx, wy));
-        quad[i].z = 0.0f;
-        quad[i].u = static_cast<float>(uu[i]);
-        quad[i].v = static_cast<float>(vv[i]);
-        quad[i].color = rgba;
+        instance.corners[i][0] = static_cast<float>(transform_.apply_x(wx, wy));
+        instance.corners[i][1] = static_cast<float>(transform_.apply_y(wx, wy));
     }
-
- // ---- ④ 入帧顶点池 + 绘制项（source=0：容器来源）----
-    const std::uint32_t begin =
-        static_cast<std::uint32_t>(frame_vertices_.size());
-    frame_vertices_.insert(frame_vertices_.end(), quad, quad + 4);
+    instance.uv[0] = static_cast<float>(u0);
+    instance.uv[1] = static_cast<float>(v0);
+    instance.uv[2] = static_cast<float>(u1);
+    instance.uv[3] = static_cast<float>(v1);
+    instance.color = rgba;
+    frame_instances_.push_back(instance);
 
     auto& item = draw_items_.emplace_back();
     item.stage = collect_stage_;

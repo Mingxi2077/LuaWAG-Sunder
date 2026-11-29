@@ -17,7 +17,13 @@
 #include "container/collide.hpp"
 #include "log/log.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
+#include <iostream>
+#include <map>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -91,13 +97,189 @@ struct scene {
     }
 };
 
+// Enumerate each pair of input rectangles once. The observable is shared cells,
+// including broadphase false positives. No production grid enumeration or sorting
+// supplies the expected set.
+struct grid_record {
+    std::uint32_t id;
+    std::uint8_t group;
+    wag::container::hit_aabb box;
+};
+
+void check_group_grid() {
+    using namespace wag::container;
+    constexpr float cell = 8.0f;
+    uniform_grid grid(cell);
+    std::vector<grid_record> records;
+    auto insert = [&](std::uint32_t id, std::uint8_t group, hit_aabb box) {
+        records.push_back({id, group, box});
+        grid.insert(id, box, group);
+    };
+    const auto clear = [&] {
+        records.clear();
+        grid.clear();
+    };
+    using pairs = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+    pairs actual{{45, 42}};
+    const auto verify = [&](const char* label) {
+        constexpr std::array<std::uint8_t, 4> groups{0, 1, 255, 17};
+        std::map<std::pair<std::uint8_t, std::uint8_t>, pairs> filtered;
+        pairs all;
+        const auto separated = [](float hi, float lo) { return std::floor(hi / cell) < std::floor(lo / cell); };
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            const auto& a = records[i];
+            for (std::size_t j = i + 1; j < records.size(); ++j) {
+                const auto& b = records[j];
+                if (separated(a.box.max_x, b.box.min_x) || separated(b.box.max_x, a.box.min_x) ||
+                    separated(a.box.max_y, b.box.min_y) || separated(b.box.max_y, a.box.min_y)) continue;
+                const auto key = std::minmax(a.id, b.id);
+                all.push_back(key);
+                filtered[{a.group, b.group}].push_back(key);
+                if (a.group != b.group) filtered[{b.group, a.group}].push_back(key);
+            }
+        }
+        std::sort(all.begin(), all.end());
+        for (const auto a : groups) {
+            for (const auto b : groups) {
+                auto& expected = filtered[{a, b}];
+                std::sort(expected.begin(), expected.end());
+                const auto total = grid.group_pairs(a, b, actual);
+                if (total != all.size() || actual != expected) {
+                    std::cerr << label << " groups=" << +a << ',' << +b
+                              << " total=" << total << '/' << all.size()
+                              << " filtered=" << actual.size() << '/' << expected.size() << '\n';
+                    const auto [got, want] = std::mismatch(actual.begin(), actual.end(), expected.begin(), expected.end());
+                    if (got != actual.end()) std::cerr << " actual pair " << got->first << ',' << got->second << '\n';
+                    if (want != expected.end()) std::cerr << " expected pair " << want->first << ',' << want->second << '\n';
+                    ++failures;
+                    return;
+                }
+            }
+        }
+        grid.candidate_pairs(actual);
+        check(actual == all, label);
+    };
+
+    verify("empty grid and reused output");
+    insert(0xffffffffu, 0, {-32, -8, 16, 24});
+    insert(0, 255, {-8, -32, 24, 16}); // Different rectangles supply the first row and column of the intersection.
+    insert(0x80000000u, 1, {-32, -8, 16, 24});
+    insert(101, 255, {-0.125f, -0.125f, -0.125f, -0.125f});
+    insert(73, 0, {16, 24, 16, 24});
+    verify("crossed spans, equal bounds and unsigned IDs");
+    for (std::uint32_t i = 1; i <= 64; ++i) {
+        const auto x = static_cast<float>(i % 5) - 2;
+        const auto y = static_cast<float>(i % 7) - 3;
+        insert(i * 2654435761u, static_cast<std::uint8_t>(i % 2), {x - 16, y - 8, x + 8, y + 16});
+    }
+    verify("dense overlap after grouped queries and generic enumeration");
+    // Adding one far corner switches the same populated scene to sparse bounds.
+    insert(41, 1, {2048, -2048, 2048, -2048});
+    verify("far corner after compact dense rectangle");
+    clear();
+    verify("clear after dense grid");
+    insert(0, 1, {-8, -8, -8, -8});
+    insert(0xffffffffu, 1, {-1, -1, -1, -1});
+    insert(7, 0, {-4, -3, -4, -3});
+    verify("same IDs with new groups, disjoint points in one negative cell");
+    insert(8, 255, {-8, -32, -1, 16});
+    insert(9, 1, {-1, -24, -1, 8});
+    verify("single column crossing negative and positive rows");
+
+    clear();
+    // Valid float coordinates whose two-dimensional cell extent exceeds INT64_MAX.
+    const float edge = std::ldexp(1.0f, 34);
+    const float high = std::nextafter(edge, 0.0f);
+    insert(3, 255, {-edge, -edge, -edge, -edge});
+    insert(11, 1, {-edge, -edge, -edge, -edge});
+    insert(5, 0, {high, high, high, high});
+    verify("opposite near-limit corners with a real negative-coordinate pair");
+
+    // One occupied cell gives an exact closed form, without materializing billions of pairs.
+    clear();
+    constexpr std::uint32_t count = 100000;
+    for (std::uint32_t i = 0; i < count; ++i) grid.insert(i, {0, 0, 0, 0}, 1);
+    const auto wide = grid.group_pairs(1, 255, actual);
+    check(wide == std::uint64_t{count} * (count - 1) / 2 && actual.empty(),
+          "absent group, unfiltered candidate count exceeds 32 bits");
+}
+
+void check_pair_reports(bool single) {
+    using namespace wag::container;
+    scene s(8);
+    const auto spawn = [&](float x, std::uint8_t g) { return s.spawn(x, x, 0, g, point()); };
+    const auto kill = [&](handle h) {
+        s.pools.pool(0).side_table().remove(handle_index(h));
+        s.pools.kill(h);
+    };
+    const handle spare = spawn(48, 7);
+    const handle a1 = spawn(1, 0), b1 = spawn(1, 255), a2 = spawn(1, 0);
+    const handle neutral = spawn(1, 3);
+    const handle near = spawn(7, 255), far = spawn(32, 255), b2 = spawn(1, 255);
+    kill(spare); // Swap b2 to the front of the side table, ahead of the lower handles.
+    s.world.rebuild();
+
+    using reports = decltype(collector::pairs);
+    const auto query = [&](std::uint8_t ga, std::uint8_t gb, std::size_t total, reports expected) {
+        collector out;
+        s.world.check(ga, gb, collect, &out, single);
+        if (s.world.candidate_count() == total && out.pairs == expected) return;
+        std::cerr << "world single=" << single << " groups=" << +ga << ',' << +gb
+                  << " candidates=" << s.world.candidate_count() << '/' << total << '\n';
+        for (const auto& [a,b] : out.pairs) std::cerr << " actual " << a << ',' << b << '\n';
+        for (const auto& [a,b] : expected) std::cerr << " expected " << a << ',' << b << '\n';
+        ++failures;
+    };
+    query(0, 255, 15, {{a1,b2}, {a2,b2}, {a1,b1}, {a2,b1}});
+    query(255, 0, 15, {{b2,a1}, {b2,a2}, {b1,a1}, {b1,a2}});
+    query(255, 255, 15, {{b2,b1}});
+    query(0, 0, 15, {{a1,a2}});
+    query(7, 255, 15, {});
+
+    // Between request callbacks: replace b1 as Lua does, kill b2, move the
+    // near miss into contact, and move an originally isolated point into contact.
+    const handle replacement = spawn(1, 255);
+    kill(b1);
+    kill(b2);
+    s.pools.get(a2)->x = 16;
+    s.pools.get(near)->x = s.pools.get(near)->y = 1;
+    s.pools.get(far)->x = s.pools.get(far)->y = 1;
+    query(0, 255, 15, {{a1,near}});
+    // A full query following a filtered query must see all groups in the original grid.
+    collector other;
+    s.world.check(0, 3, collect, &other);
+    check(has_only_ordered_pair(other, a1, neutral) && s.world.candidate_count() == 15,
+          "full query after grouped query sees a different group");
+    s.world.rebuild();
+    query(0, 255, 10, {{a1,far}, {a1,replacement}, {a1,near}});
+    s.world.rebuild_for_check_one();
+    check(s.world.candidate_count() == 0, "check_one rebuild clears unfiltered count");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace wag::container;
 
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     wag::log::init(".", true, wag::log::mode::non_interactive);
+    if (argc > 1) {
+        if (argc != 2) return 2;
+        uniform_grid grid(1);
+        const std::string_view mode(argv[1]);
+        if (mode == "--oversize-both-axes") {
+            constexpr float edge = 2'000'000'000.0f;
+            grid.insert(0, {-edge, -edge, edge, edge});
+        } else if (mode == "--oversize-one-row") {
+            grid.insert(0, {0, 0, 4096, 0});
+        } else {
+            return 2;
+        }
+        return 0; // Reaching here means the required rejection was skipped.
+    }
+    check_group_grid();
+    check_pair_reports(true);
+    check_pair_reports(false);
 
     // 当前引擎 cell=32：错误的正方形 AABB 会让 x=32 的真实命中落在另一格。
     {

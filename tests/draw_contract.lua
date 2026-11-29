@@ -202,7 +202,24 @@ local function draw_self_only()
     draw.draw_image(blue, 5, 0,  80, 48, 32, 32) -- band member, centered at 96
     draw.draw_image(blue, 6, 0,  48, 48, 32, 32) -- inside light, outside band
     draw.draw_image(blue, 6, 0, 176, 48, 32, 32) -- wrong composite location
-    if step == 7 then draw.draw_image(edge, 1, 0, 232, 96, 32, 32) end
+    if step == 7 then
+        draw.draw_image(edge, 1, 0, 232, 96, 32, 32)
+        -- A separate red batch inside the green self_only light. Its 24x8
+        -- footprint rotates about (118,8) to cover [114,122] x [-4,20].
+        local pool = c.new_pool("mask-container")
+        local h = c.spawn(pool,{class=1,img=red,x=106,y=12,sx=12,sy=8,rot=math.pi/2,layer=5})
+        draw.emit_containers()
+        c.kill(h)
+    end
+    if step == 6 then
+        -- Over the layer-6 blue strip, outside this light. Use separate script and container batches.
+        local function v(x,y) return {x=x,y=y,z=0,u=0,v=0,color=0x80FF0000} end
+        wag.draw.draw_vertices(0,7,0,v(176,40),v(188,40),v(188,24),v(176,24))
+        local h = c.spawn(c.new_pool("mask-alpha"),{class=1,img=red,layer=7,
+            x=196,y=40,sx=6,sy=16,rgba=0x80FFFFFF})
+        wag.draw.emit_containers()
+        c.kill(h)
+    end
     wag.light.band { id="self", from=5, to=5 }
     wag.light.add { kind="point", x=96, y=32, radius=40, color=0xFF00FF00,
         intensity=1, layer=5, reach="self_only", depth=0 }
@@ -213,6 +230,31 @@ end
 
 local function spawn_tile(img, left, layer, z)
     return c.spawn(order_pool, { class=1, img=img, x=left, y=68, sx=8, sy=16, layer=layer, z=z })
+end
+
+local function draw_program_barriers()
+    local shader = draw.load_shader("contract-segment", resolve.luminosa_dir() .. "/Project/segment.fs")
+    local function quad(img, layer, x, top, w, bottom, uvw)
+        local function v(px, py, u, t)
+            return {x=px, y=py, z=0, u=u, v=t, color=0xFFFFFF00}
+        end
+        draw.draw_vertices(img, layer, 0, v(x,top,0,0), v(x+w,top,uvw,0),
+            v(x+w,bottom,uvw,1), v(x,bottom,0,1))
+    end
+    -- Same red texture, yellow vertex color and normal blending: only the program changes.
+    quad(red, 1, 20,40,20,20,2)
+    draw.set_state{vertex_color="Add"}
+    quad(red, 2, 60,40,20,20,2)
+    draw.reset_state("vertex_color")
+    quad(red, 3, 100,40,20,20,2)
+    -- Custom coordinates are frame pixels. Sample both UV halves in the upper letterbox bar.
+    draw.set_state{shader=shader, shader_params={0,1,1,1}}
+    quad(0, 4, 400,0,64,240,64)
+    draw.set_state{shader_params={1,0,1,1}}
+    quad(0, 5, 480,0,32,240,32)
+    draw.set_state{shader=0}
+    quad(red, 6, 150,40,20,20,2)
+    draw.capture_snapshot()
 end
 
 local function draw_container_order()
@@ -323,6 +365,22 @@ function MainRenderFunc()
         draw.draw_image(blue,100,0,100,70,20,20)
         local pool = c.new_pool("sort-source")
         c.spawn(pool,{class=1,img=red,x=100,y=70,sx=10,sy=20,layer=100,z=0,blend=1})
+        local function marker(img, x, z, rgba)
+            c.spawn(pool,{class=1,img=img,x=x,y=108,sx=10,sy=16,layer=110,z=z,rgba=rgba})
+        end
+        -- Queue the public commands first. After sorting, the first blue run
+        -- starts with a script, the last starts with a tinted container.
+        draw.draw_image(blue,110,-5,108,108,20,16)
+        draw.draw_image(blue,110,-4,120,108,20,16)
+        draw.draw_image(blue,110,6,170,108,20,16)
+        marker(blue,114,-4,0xFF404040)
+        marker(red,20,0,0x80FFFFFF)
+        marker(blue,24,0,0x80FFFFFF)
+        marker(red,28,0,0x80FFFFFF)
+        -- Same texture, opposite collection and z order, distinct vertex colors.
+        marker(red,64,3,0xFF400000)
+        marker(red,72,2,0xFFFFFFFF)
+        marker(blue,162,6,0xFF404040)
         draw.emit_containers()
         draw.set_state{blend="Add"}
         draw.draw_image(red,100,0,140,70,20,20)
@@ -356,6 +414,7 @@ function MainRenderFunc()
         wag.light.band{id="carry", from=1, to=1}
         point(40, 1)
         point(40, 1)
+        draw_program_barriers()
     elseif step == 26 or step == 31 then
         local stats = wag.light.stats()
         assert(stats.bands == 0 and stats.commits == 0 and stats.lights == 0 and stats.fill_ratio == 0,
@@ -400,6 +459,7 @@ function ExtRenderFunc()
 end
 
 function OnRenderEnd()
+    if step == 23 then draw_contract_bind_foreign_buffers() end
     if step >= 20 and step <= 22 then
         draw.draw_image(blue, 0, 0, 0, 70, 20, 20)
         if step == 22 then

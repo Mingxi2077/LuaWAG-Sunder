@@ -18,7 +18,7 @@ $compiler = ($cache -cmatch '^CMAKE_CXX_COMPILER:[^=]+=') -replace '^.*?=', ''
 $savedPath = $env:PATH
 try {
     $env:PATH = "$(Split-Path -Parent $compiler);$savedPath"
-    $targets = @('LuaWAG', 'wag_deploy_runtime', 'pool_check', 'hit_check', 'collide_check', 'rng_contract',
+    $targets = @('LuaWAG', 'wag_deploy_runtime', 'pool_check', 'hit_check', 'collide_check', 'broad_equivalence_check', 'rng_contract',
         'input_batch_inject', 'focus_input_inject', 'reload_window_inject', 'audio_pcm_reclaim', 'draw_contract', 'reload_preflight_gc')
     & "$cmake" --build $build --parallel 4 --target @targets
     if ($LASTEXITCODE -ne 0) { throw "Release build failed (exit=$LASTEXITCODE)." }
@@ -33,11 +33,11 @@ try {
 
     for ($round = 1; $round -le $Rounds; ++$round) {
         Write-Host "Stage 1 contracts, round $round/$Rounds"
-        & "$cmake" --build $build --target check_pool
-        if ($LASTEXITCODE -ne 0) { throw "check_pool failed (exit=$LASTEXITCODE)." }
+        & "$cmake" --build $build --target check_pool check_collision
+        if ($LASTEXITCODE -ne 0) { throw "Native pool/collision checks failed (exit=$LASTEXITCODE)." }
         Push-Location -LiteralPath (Join-Path $bench 'pool_check_run')
         try {
-            foreach ($name in @('hit_check', 'collide_check', 'rng_contract')) {
+            foreach ($name in @('hit_check', 'broad_equivalence_check', 'rng_contract')) {
                 & (Join-Path $bench "$name.exe")
                 if ($LASTEXITCODE -ne 0) { throw "$name failed (exit=$LASTEXITCODE)." }
             }

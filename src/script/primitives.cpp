@@ -39,6 +39,7 @@
 
 #include <string_view>
 #include <algorithm>
+#include <iterator>
 #include <filesystem>
 #include <cmath>
 #include <cstdint>
@@ -3299,7 +3300,7 @@ int l_container_write(lua_State* L) {
 //
 // 【为什么不是 FFI】工程的 harden 已经把 ffi/jit 封死（WagLib/harden.lua：
 // "ffi 允许脚本直接读写内存 ⇒ 同一项目在不同机器上行为可能不同"）。
-// 在 C 侧顺序读 Lua 数组，每行只取一次；批量校验成功后再写回。
+// 原始读取一行后按列校验，整批成功后才写回。
 // -----------------------------------------------------------------------------
 int l_container_write_batch(lua_State* L) {
     auto& eng = engine_of(L);
@@ -3324,7 +3325,7 @@ int l_container_write_batch(lua_State* L) {
                           "write_batch 的 pool id");
 
     // 同 draw_vertices 一样复用暂存；Lua 抛错可能长跳转，
-    // 不能把需要析构的缓冲交给它。这段只做 rawget 和数值转换，不派发回调。
+    // 不能把需要析构的缓冲交给它。读取期间不调用项目脚本。
     using container = wag::container::container;
     static std::vector<container*> targets;
     static std::vector<container> values;
@@ -3333,6 +3334,14 @@ int l_container_write_batch(lua_State* L) {
     targets.reserve(static_cast<std::size_t>(n));
     values.reserve(static_cast<std::size_t>(n));
 
+    // 每行暂留在实参之后。Lua C 调用保证这段栈余量，另留两个错误诊断槽。
+    static_assert(fields + 2 <= LUA_MINSTACK);
+    const int args_top = lua_gettop(L);
+    // 一行及三个 unpack 参数能放进新线程的最小栈，无须为批量数据扩栈。
+    static_assert(fields + 3 <= LUA_MINSTACK);
+    lua_State* const scratch = lua_tothread(L, lua_upvalueindex(2));
+    const auto unpack_range = lua_tocfunction(L, lua_upvalueindex(1));
+    const int column_base = unpack_range != nullptr ? args_top : args_top - 1;
     for (int i = 0; i < n; ++i) {
         const int base = i * fields;
         const auto bad_field = [i](const char* field, const char* got, const char* want) {
@@ -3345,58 +3354,107 @@ int l_container_write_batch(lua_State* L) {
             e.want = want;
             wag::fail_boundary(e);
         };
-        const auto number_at = [&](int offset, const char* field) {
+        const auto number_at = [&](int index, const char* field) {
             int isnum = 0;
-            lua_rawgeti(L, 3, base + offset);
-            const double value = lua_tonumberx(L, -1, &isnum);
+            const double value = lua_tonumberx(L, index, &isnum);
             if (!isnum) {
+                // 错误处理器可以触发 GC。与逐项读取相同，此时只保留出错的值。
+                lua_pushvalue(L, index);
+                lua_replace(L, args_top + 1);
+                lua_settop(L, args_top + 1);
                 bad_field(field, luaL_typename(L, -1), "一个数");
             }
-            lua_pop(L, 1);
             return value;
         };
-        const auto float_at = [&](int offset, const char* field) {
+        const auto float_at = [&](int index, const char* field) {
             constexpr double limit = std::numeric_limits<float>::max();
-            const double value = number_at(offset, field);
+            const double value = number_at(index, field);
             if (!(value >= -limit && value <= limit)) {
+                lua_settop(L, args_top);
                 char got[64];
                 std::snprintf(got, sizeof(got), "%g", value);
                 bad_field(field, got, "float 范围内的有限实数");
             }
             return static_cast<float>(value);
         };
-        const auto integer_at = [&](int offset, const char* field, double min, double max) {
-            const double value = number_at(offset, field);
-            if (!in_integer_range(value, min, max)) {
+        const auto integer_at = [&](int index, const char* field, double min, double max) {
+            const double value = number_at(index, field);
+            const bool in_range = value >= min && value <= max;
+            const auto integer = in_range ? static_cast<std::int64_t>(value) : 0;
+            if (!in_range || static_cast<double>(integer) != value) {
+                lua_settop(L, args_top);
                 char got[64];
                 char want[96];
                 std::snprintf(got, sizeof(got), "%g", value);
                 std::snprintf(want, sizeof(want), "%.0f..%.0f 内的整数", min, max);
                 bad_field(field, got, want);
             }
-            return static_cast<std::int64_t>(value);
+            return integer;
         };
 
-        const auto raw_handle = integer_at(1, "handle", 0, kMaxExactLuaInt);
-        container* const target = require_container(
-            eng, static_cast<handle>(raw_handle), "write_batch 的 handle");
+        if (unpack_range != nullptr) {
+            lua_pushvalue(L, 3);
+            lua_xmove(L, scratch, 1);
+            lua_pushinteger(scratch, base + 1);
+            lua_pushinteger(scratch, base + fields);
+            // LuaJIT 基础库的 C 版 unpack 仅访问三个参数，按整数键原始读取。
+            // 直接取其返回值不会派发新的 Lua 调用钩子。
+            const int results = unpack_range(scratch);
+            lua_xmove(scratch, L, results);
+            lua_settop(scratch, 0);
+        } else {
+            lua_rawgeti(L, 3, base + 1);
+        }
+        const auto raw_handle = integer_at(unpack_range != nullptr ? column_base + 1 : -1, "handle", 0, kMaxExactLuaInt);
+        const auto h = static_cast<handle>(raw_handle);
+        container* target;
+        if (unpack_range != nullptr) {
+            target = eng.containers().try_get(h);
+            if (target == nullptr) {
+                // 错误处理器可收集弱表值，先释放这一行的所有预读引用。
+                lua_settop(L, args_top);
+                target = require_container(eng, h, "write_batch 的 handle");
+            }
+        } else {
+            lua_pop(L, 1);
+            target = require_container(eng, h, "write_batch 的 handle");
+            for (int offset = 2; offset <= fields; ++offset) {
+                lua_rawgeti(L, 3, base + offset);
+            }
+        }
         container row = *target;
-        row.x = float_at(2, "x");
-        row.y = float_at(3, "y");
-        row.vx = float_at(4, "vx");
-        row.vy = float_at(5, "vy");
-        row.rot = float_at(6, "rot");
-        row.sx = float_at(7, "sx");
-        row.sy = float_at(8, "sy");
-        row.z = float_at(9, "z");
-        row.rgba = static_cast<std::uint32_t>(integer_at(10, "rgba", 0, 0xFFFFFFFFu));
-        row.frame = static_cast<std::uint16_t>(integer_at(11, "frame", 0, 65535));
-        row.blend = static_cast<std::uint8_t>(integer_at(12, "blend", 0, 7));
-        row.motion = static_cast<std::uint8_t>(integer_at(13, "motion", 0, 255));
-        row.visible = static_cast<std::uint8_t>(integer_at(14, "visible", 0, 1));
-        row.layer = integer_at(15, "layer", -kMaxExactLuaInt, kMaxExactLuaInt);
-        row.vcolor = static_cast<std::uint8_t>(integer_at(16, "vcolor", 0, 3));
-        row.tex_alpha = static_cast<std::uint8_t>(integer_at(17, "tex_alpha", 0, 1));
+        row.x = float_at(column_base + 2, "x");
+        row.y = float_at(column_base + 3, "y");
+        row.vx = float_at(column_base + 4, "vx");
+        row.vy = float_at(column_base + 5, "vy");
+        row.rot = float_at(column_base + 6, "rot");
+        row.sx = float_at(column_base + 7, "sx");
+        row.sy = float_at(column_base + 8, "sy");
+        row.z = float_at(column_base + 9, "z");
+        // 后八列同为整数，依公开列序读取并校验；首次失败时立即报告该列。
+        struct integer_column {
+            const char* name;
+            double min, max;
+        };
+        static constexpr integer_column columns[] = {
+            {"rgba", 0, 0xFFFFFFFFu}, {"frame", 0, 65535}, {"blend", 0, 7}, {"motion", 0, 255},
+            {"visible", 0, 1}, {"layer", -kMaxExactLuaInt, kMaxExactLuaInt},
+            {"vcolor", 0, 3}, {"tex_alpha", 0, 1},
+        };
+        std::int64_t decoded[std::size(columns)];
+        for (int j = 0; j < static_cast<int>(std::size(columns)); ++j) {
+            const auto& col = columns[j];
+            decoded[j] = integer_at(column_base + 10 + j, col.name, col.min, col.max);
+        }
+        row.rgba = static_cast<std::uint32_t>(decoded[0]);
+        row.frame = static_cast<std::uint16_t>(decoded[1]);
+        row.blend = static_cast<std::uint8_t>(decoded[2]);
+        row.motion = static_cast<std::uint8_t>(decoded[3]);
+        row.visible = static_cast<std::uint8_t>(decoded[4]);
+        row.layer = decoded[5];
+        row.vcolor = static_cast<std::uint8_t>(decoded[6]);
+        row.tex_alpha = static_cast<std::uint8_t>(decoded[7]);
+        lua_settop(L, args_top);
         targets.push_back(target);
         values.push_back(row);
     }
@@ -4611,8 +4669,11 @@ void register_primitives(state& st, wag::engine& eng) {
      lua_setfield(L, -2, "set_hit"));
     (lua_pushcclosure(L, (&l_container_replace), 0),
      lua_setfield(L, -2, "replace"));
-    (lua_pushcclosure(L, (&l_container_write_batch), 0),
-     lua_setfield(L, -2, "write_batch"));
+    // 在项目脚本执行前捕获基础库函数。每个 Lua 状态持有自己的工作栈。
+    lua_getglobal(L, "unpack");
+    lua_newthread(L);
+    lua_pushcclosure(L, l_container_write_batch, 2);
+    lua_setfield(L, -2, "write_batch");
     lua_setfield(L, -2, "container");
 
  // wag.collide —— 碰撞原语（//）

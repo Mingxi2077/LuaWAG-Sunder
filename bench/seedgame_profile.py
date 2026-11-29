@@ -140,11 +140,19 @@ def profile(folder, require_trace=False, geometry_reference=None):
                 for field in ("items", "batches", "upload_bytes", "selected_commits", "empty_commits", "mask_passes"):
                     expect(sample[field], ref[field], f"CPU cycle {sample['cpu_frame']} traced {field}")
     groups = defaultdict(list)
+    resumed = set()
     for row, diag in zip(phases, perf):
         row.update(frame_ms=diag["frame_ms"], draw_calls=diag["draw_calls"], bullets=int(row["bullets"]))
+        if "blend_query_us" in row:
+            row["blend_query_swap_us"] = row["blend_query_us"] + row["swap_cpu_us"]
         action = row["action"]
+        if action == "resume_pause":
+            resumed.add("play")
+        elif action == "resume_replay_pause":
+            resumed.add("replay")
         groups[action if action in STEADY else "transition"].append(row)
         if action in ("play", "replay"):
+            groups[action + ("_after_resume" if action in resumed else "_before_pause")].append(row)
             # The fixture records bullet count at Ext entry, before the game update.
             groups[action + ("_entry_bullets_lt20" if row["bullets"] < 20 else
                              "_entry_bullets_20to39" if row["bullets"] < 40 else "_entry_bullets_ge40")].append(row)
@@ -157,7 +165,7 @@ def profile(folder, require_trace=False, geometry_reference=None):
                             "main_logic_us", "post_render_hooks_us", "sort_check_us",
                             "sort_us", "batch_us", "submit_us", "present_blit_us", "swap_cpu_us", "gpu_ns"))
             if "blend_query_us" in rows[0]:
-                metrics.append("blend_query_us")
+                metrics.extend(("blend_query_us", "blend_query_swap_us"))
                 entry["blend_query_locations"] = sorted({r["blend_query_location"] for r in rows})
             statuses = defaultdict(int)
             for row in rows:

@@ -81,6 +81,24 @@ class CollisionTraceTests(unittest.TestCase):
         sample, = summarize(rows)
         self.assertEqual((sample["candidate_ns"], sample["unique_candidates"]), (1, 0))
 
+    def test_only_a_lone_pair_may_scan_a_subset_of_the_cache(self):
+        def rows(scans, hits, mixed=False):
+            events = [(5001, 2 if mixed else 1), (5010, 1), (5011, 4), (5012, 8),
+                      (5020, 0), (5021, 6), (5030, 0x0102), (5032, scans), (5040, hits), (5041, 0)]
+            if mixed:
+                events.extend([(5031, 2), (5032, 4), (5040, 0), (5041, 0)])
+            events.append((5003, 0))
+            return cycle(1, 1, [(i, tag, value) for i, (tag, value) in enumerate(events, 2)])
+
+        for scans, hits in ((0, 0), (4, 3), (6, 3)):
+            with self.subTest(scans=scans):
+                sample, = summarize(rows(scans, hits))
+                self.assertEqual((sample["unique_candidates"], sample["request_scans"], sample["hits"]),
+                                 (6, scans, hits))
+        for scans, hits, mixed in ((7, 3, False), (2, 3, False), (4, 3, True)):
+            with self.subTest(scans=scans, hits=hits, mixed=mixed), self.assertRaises(ValueError):
+                summarize(rows(scans, hits, mixed))
+
     def test_legacy_trace_has_no_samples(self):
         begin, _, end = cycle(1, 1, [])
         self.assertEqual(summarize([begin, dict(begin, kind="event", domain="draw", a="4000"), end]), [])

@@ -1,3 +1,4 @@
+#include "draw/gl_api.hpp"
 #include "draw/renderer.hpp"
 #include "diagnostics/diagnostics.hpp"
 #include "engine/engine.hpp"
@@ -75,6 +76,57 @@ int set_blend(lua_State* L) {
         glDisable(GL_BLEND);
     }
     return 0;
+}
+
+using gl = wag::draw::gl_api;
+gl::uint_t foreign_vao = 0, foreign_buffers[2]{};
+constexpr std::array<GLuint, 4> sentinel{0x2468ace0u, 0xdeadbeefu, 0x13579bdfu, 0xabcdef01u};
+
+int bind_foreign_buffers(lua_State* L) {
+    gl::gen_vertex_arrays(1, &foreign_vao);
+    gl::gen_buffers(2, foreign_buffers);
+    gl::use_program(0);
+    gl::bind_vertex_array(foreign_vao);
+    gl::bind_buffer(GL_ARRAY_BUFFER, foreign_buffers[0]);
+    gl::buffer_data(GL_ARRAY_BUFFER, sizeof(sentinel), sentinel.data(), GL_STATIC_DRAW);
+    gl::bind_buffer(GL_ELEMENT_ARRAY_BUFFER, foreign_buffers[1]);
+    gl::buffer_data(GL_ELEMENT_ARRAY_BUFFER, sizeof(sentinel), sentinel.data(), GL_STATIC_DRAW);
+    const auto err = glGetError();
+    if (err != GL_NO_ERROR) return luaL_error(L, "foreign buffer setup: GL error %d", int(err));
+    return 0; // Deliberately leave all three bound for the upcoming scene submission.
+}
+
+void check_foreign_buffers() {
+    GLint previous_vao = 0, previous_copy = 0, attached = 0;
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previous_vao);
+    glGetIntegerv(GL_COPY_READ_BUFFER, &previous_copy);
+    gl::bind_vertex_array(foreign_vao);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &attached);
+    const GLenum attachment_error = glGetError();
+    char attachment_detail[96];
+    std::snprintf(attachment_detail, sizeof(attachment_detail), "VAO=%u EBO=%d expected=%u gl=0x%x",
+                  unsigned(foreign_vao), attached, unsigned(foreign_buffers[1]), unsigned(attachment_error));
+    receipt("foreign VAO kept its EBO", foreign_vao && attached == GLint(foreign_buffers[1]) &&
+            attachment_error == GL_NO_ERROR, attachment_detail);
+    gl::bind_vertex_array(previous_vao);
+    const auto size = reinterpret_cast<PFNGLGETBUFFERPARAMETERIVPROC>(SDL_GL_GetProcAddress("glGetBufferParameteriv"));
+    const auto read = reinterpret_cast<PFNGLGETBUFFERSUBDATAPROC>(SDL_GL_GetProcAddress("glGetBufferSubData"));
+    for (int i = 0; i < 2; ++i) {
+        GLint bytes = -1;
+        std::array<GLuint, 4> got{};
+        gl::bind_buffer(GL_COPY_READ_BUFFER, foreign_buffers[i]);
+        if (size) size(GL_COPY_READ_BUFFER, GL_BUFFER_SIZE, &bytes);
+        if (read && bytes == GLint(sizeof(got))) read(GL_COPY_READ_BUFFER, 0, sizeof(got), got.data());
+        const GLenum err = glGetError();
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "buffer=%u bytes=%d sentinel match=%d gl=0x%x",
+                      unsigned(foreign_buffers[i]), bytes, int(got == sentinel), unsigned(err));
+        receipt(i == 0 ? "foreign VBO sentinel intact" : "foreign EBO sentinel intact",
+                foreign_buffers[i] && bytes == GLint(sizeof(got)) && got == sentinel && err == GL_NO_ERROR, detail);
+    }
+    gl::bind_buffer(GL_COPY_READ_BUFFER, previous_copy);
+    gl::delete_vertex_arrays(1, &foreign_vao);
+    gl::delete_buffers(2, foreign_buffers);
 }
 
 // Main normally queues before Ext. Reverse one pair inside Main to distinguish stage from FIFO.
@@ -220,6 +272,147 @@ void check_native_light_limits(wag::engine& engine) {
     check_light_cycle(r.take_light_stats(), "native next frame rounds each light", 2, 14, 0, 0);
 }
 
+// The two quads can be submitted together or separately. Inspect the linked
+// program here, before the renderer returns the borrowed texture units.
+template<class T> T texture_proc(const char* name) {
+    auto fn = reinterpret_cast<T>(SDL_GL_GetProcAddress(name));
+    if (!fn) wag::log::terminate("draw-contract", "missing GL 3.3 entry", name);
+    return fn;
+}
+
+PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC color_attachment;
+gl::pfn_draw_elements original_draw;
+GLint write_texture;
+int inspected_indices;
+
+void check_draw_inputs(GLenum mode, GLsizei count, GLenum type, const void* indices) {
+    static const auto uniform = texture_proc<PFNGLGETACTIVEUNIFORMPROC>("glGetActiveUniform");
+    static const auto value = texture_proc<PFNGLGETUNIFORMIVPROC>("glGetUniformiv");
+    GLint output = 0, program = 0, active = 0, uniforms = 0, name_size = 0;
+    color_attachment(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &output);
+    if (output != write_texture || output == 0) {
+        receipt("feedback fixture target", false, "scene color attachment changed before draw");
+        return;
+    }
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    gl::get_program_iv(program, GL_ACTIVE_UNIFORMS, &uniforms);
+    gl::get_program_iv(program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &name_size);
+    std::string name(name_size, '\0');
+    int inputs = 0;
+    bool feedback = false;
+    for (GLint i = 0; i < uniforms; ++i) {
+        GLint size = 0;
+        GLenum kind = 0;
+        uniform(program, i, name_size, nullptr, &size, &kind, name.data());
+        if (kind != GL_SAMPLER_2D) continue;
+        for (GLint j = 0; j < size; ++j) {
+            std::string element(name.c_str());
+            if (size > 1) element.replace(element.rfind("[0]"), 3, "[" + std::to_string(j) + "]");
+            const GLint location = gl::get_uniform_location(program, element.c_str());
+            GLint unit = -1, texture = 0;
+            value(program, location, &unit);
+            gl::active_texture(GL_TEXTURE0 + unit);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+            if (texture == write_texture) {
+                const auto detail = element + " unit=" + std::to_string(unit) +
+                                    " input=write texture " + std::to_string(texture);
+                receipt("framebuffer feedback", false, detail.c_str());
+                feedback = true;
+            }
+            ++inputs;
+        }
+    }
+    gl::active_texture(active);
+    if (inputs && !feedback && mode == GL_TRIANGLES) inspected_indices += count;
+    if (!feedback) original_draw(mode, count, type, indices);
+}
+
+void check_texture_inputs(wag::engine& engine) {
+    auto& r = engine.renderer();
+    std::uint64_t red_image = 0, blue_image = 0;
+    const auto gen = texture_proc<PFNGLGENSAMPLERSPROC>("glGenSamplers");
+    const auto bind = texture_proc<PFNGLBINDSAMPLERPROC>("glBindSampler");
+    const auto param = texture_proc<PFNGLSAMPLERPARAMETERIPROC>("glSamplerParameteri");
+    const auto border = texture_proc<PFNGLSAMPLERPARAMETERFVPROC>("glSamplerParameterfv");
+    const auto remove = texture_proc<PFNGLDELETESAMPLERSPROC>("glDeleteSamplers");
+    color_attachment = texture_proc<PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC>("glGetFramebufferAttachmentParameteriv");
+    if (!r.lookup_image_handle("red", red_image) || !r.lookup_image_handle("blue", blue_image)) {
+        receipt("texture fixture", false, "missing red/blue fixture image");
+        return;
+    }
+    const auto queue_pair = [&] {
+        r.begin_frame(engine.viewport().get_transform(), engine.viewport().get_viewport(),
+                      engine.window().get_frame_geometry());
+        const wag::draw::source_rect edge{0, 0.5, 0, 0};
+        r.draw_image(red_image, 0, 0, 20, 70, 20, 20);
+        r.draw_image(blue_image, 0, 1, 60, 70, 20, 20, &edge);
+    };
+
+    queue_pair();
+    GLuint samplers[2]{};
+    gen(2, samplers);
+    const GLfloat opaque_red[]{1, 0, 0, 1};
+    param(samplers[0], GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    param(samplers[0], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    param(samplers[0], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    border(samplers[0], GL_TEXTURE_BORDER_COLOR, opaque_red);
+    param(samplers[1], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    param(samplers[1], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    bind(0, samplers[0]);
+    bind(1, samplers[1]);
+    r.end_frame();
+    gl::active_texture(GL_TEXTURE1);
+    GLint restored = 0;
+    glGetIntegerv(GL_SAMPLER_BINDING, &restored);
+    gl::active_texture(GL_TEXTURE0);
+    GLint base = 0;
+    glGetIntegerv(GL_SAMPLER_BINDING, &base);
+    const GLenum sampler_error = glGetError();
+    receipt("sprite sampler bindings restored", samplers[0] && samplers[1] && base == GLint(samplers[0]) &&
+            restored == GLint(samplers[1]) && sampler_error == GL_NO_ERROR, "units 0 and 1 after scene submission");
+    remove(2, samplers); // Release the test samplers before present samples the scene.
+    r.present_frame();
+    read_pixels({{"first sprite texture", 60, 240, red},
+                 {"second sprite uses unit zero sampler", 140, 240, {128, 0, 128}, 1}});
+
+    queue_pair();
+    GLint kind = 0;
+    color_attachment(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &kind);
+    color_attachment(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &write_texture);
+    if (kind != GL_TEXTURE || write_texture <= 0) {
+        receipt("feedback fixture target", false, "expected a nonzero scene texture");
+        r.end_frame();
+        r.present_frame();
+        return;
+    }
+    GLint prior[2]{};
+    for (int i = 0; i < 2; ++i) {
+        gl::active_texture(GL_TEXTURE2 + i);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prior[i]);
+        glBindTexture(GL_TEXTURE_2D, write_texture);
+    }
+    gl::active_texture(GL_TEXTURE0);
+    inspected_indices = 0;
+    original_draw = gl::draw_elements;
+    gl::draw_elements = check_draw_inputs;
+    r.end_frame();
+    gl::draw_elements = original_draw;
+    for (int i = 0; i < 2; ++i) {
+        gl::active_texture(GL_TEXTURE2 + i);
+        GLint texture = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+        if (texture != write_texture) receipt("foreign texture binding changed", false,
+                                               ("unit=" + std::to_string(2+i)).c_str());
+        glBindTexture(GL_TEXTURE_2D, prior[i]);
+    }
+    gl::active_texture(GL_TEXTURE0);
+    const GLenum feedback_error = glGetError();
+    receipt("sprite samplers exclude scene write texture", inspected_indices == 12 && feedback_error == GL_NO_ERROR,
+            ("checked indices=" + std::to_string(inspected_indices) + " expected=12").c_str());
+    r.present_frame();
+}
+
 void run_contract(wag::engine& engine) {
     wag::time::frame_pipeline pipeline;
     auto& r = engine.renderer();
@@ -275,12 +468,16 @@ void run_contract(wag::engine& engine) {
     snapshot(r, {{"unrequested frame retains previous output", 504, 416, red}});
 
     pipeline.run_one_frame(engine); // Cold band mask, matching spaces, letterbox.
-    snapshot(r, {{"cold self_only member", 416, 272, cyan}, {"cold self_only nonmember", 384, 272, blue}});
+    snapshot(r, {{"cold self_only member", 416, 272, cyan}, {"cold self_only nonmember", 384, 272, blue},
+                 {"mask preserves script alpha over blue", 502, 272, {128,0,127}, 1},
+                 {"mask preserves container alpha over blue", 522, 272, {128,0,127}, 1}});
     check_light_stats(r, "warm light fill recorded", 1, 1256);
 
     pipeline.run_one_frame(engine);
     snapshot(r, {{"different spaces member", 416, 304, cyan}, {"different spaces nonmember", 384, 304, blue},
-                 {"no light at doubled x", 512, 304, blue}});
+                 {"no light at doubled x", 512, 304, blue},
+                 {"rotated container mask tip", 438, 276, {255,255,0}},
+                 {"rotated container mask exterior", 430, 256, black}});
     check_light_stats(r, "next frame light fill retained", 1, 1256);
     // Report, do not bless a particular mapping for a crop after an uncaptured mode change.
     // Capture-time geometry yields black/red; the newer letterbox samples blue/blue.
@@ -348,7 +545,13 @@ void run_contract(wag::engine& engine) {
                  {"sort source precedes blend", 220, 240, blue},
                  {"sort blend precedes sequence", 300, 240, {255,0,255}},
                  {"sort does not group textures", 404, 240, red},
-                 {"sorted texture exposed strip", 388, 240, blue}}, 481);
+                 {"sorted texture exposed strip", 388, 240, blue},
+                 {"transparent container red blue red", 64, 320, {160,0,64}, 1},
+                 {"sorted same texture container tint", 156, 320, {64,0,0}},
+                 {"sorted same texture exposed strip", 176, 320, red},
+                 {"container after earlier script", 236, 320, {0,0,64}},
+                 {"tied script after container", 248, 320, blue},
+                 {"mixed batch retains container prefix", 332, 320, {0,0,64}}}, 481);
     pipeline.run_one_frame(engine);
     snapshot(r, {{"sorted item 2048", 60, 240, red}, {"sorted item 2049", 140, 240, blue},
                  {"sorted item 65535", 220, 240, blue}, {"sorted item 65536", 300, 240, red},
@@ -363,6 +566,11 @@ void run_contract(wag::engine& engine) {
 
     pipeline.run_one_frame(engine);
     check_light_cycle(r.last_light_stats(), "active lights before sleep", 2, 2512, 2, 1);
+    check_foreign_buffers(); // Observe before snapshot() does its own redraw and buffer uploads.
+    snapshot(r, {{"segment initial mul", 60, 180, red}, {"segment add variant", 140, 180, {255,255,0}},
+                 {"segment returned mul", 220, 180, red}, {"segment mul after custom", 320, 180, red},
+                 {"custom wide left UV", 416, 400, cyan}, {"custom wide right UV", 448, 400, red},
+                 {"custom narrow left params", 488, 400, {255,0,255}}, {"custom narrow right UV", 504, 400, green}}, 481);
     if (!set_client(engine, false)) return;
     pipeline.run_one_frame(engine);
     check_light_cycle(r.last_light_stats(), "idle sleep records zero work", 0, 0, 0, 0);
@@ -393,6 +601,7 @@ void run_contract(wag::engine& engine) {
     std::snprintf(detail, sizeof(detail), "restored=%u control=%u", restored, control);
     receipt("recovery matches control without rejected commit", restored == control && control != 0, detail);
     check_native_light_limits(engine);
+    check_texture_inputs(engine);
 }
 } // namespace
 
@@ -417,6 +626,8 @@ int main() {
     lua_setglobal(L, "draw_contract_target");
     lua_pushcfunction(L, set_blend);
     lua_setglobal(L, "draw_contract_set_blend");
+    lua_pushcfunction(L, bind_foreign_buffers);
+    lua_setglobal(L, "draw_contract_bind_foreign_buffers");
 
     const bool ready = wag::script::run_script_file(engine.script(), root + "/Luminosa/WagLib/init.lua") &&
                        engine.frame_loop_requested();

@@ -1104,7 +1104,7 @@ public:
  /// · 状态从**容器字段**来，不读全局 `state_`（：三态是逐容器的）；
  /// · `rot` 绕四边形**中心**旋转（rot=0 时与 draw_image_scaled 完全一致）；
  /// · 负 sx/sy = 镜像：翻转 UV，不改变位置；
- /// · 直接算 4 个顶点、直接入帧顶点池，**不走** draw_vertices 的通用形状校验
+ /// · 收集时保存 4 个像素角点、帧 UV 与颜色，**不走** draw_vertices 的通用形状校验
  /// （容器字段在 spawn/write 已校验；这里只兜有限值）。
  ///
  /// 【排序】仍按 layer/z/来源/混合排序，vcolor/tex_alpha 只影响 flush 点。
@@ -1312,6 +1312,25 @@ private:
     gl_api::uint_t vao_ = 0;
     gl_api::uint_t vbo_ = 0;
     gl_api::uint_t ibo_ = 0;
+
+    // 四角依次为左上、右上、右下、左下，与 vertex::x/y 使用同一像素坐标。
+    struct container_instance {
+        float corners[4][2];
+        float uv[4]; // 镜像后的 u0、v0、u1、v1
+        std::uint32_t color;
+        void expand(vertex* dst) const noexcept;
+    };
+    static_assert(sizeof(container_instance) == 52);
+    inline static constexpr std::uint16_t container_indices_[] = {0, 1, 2, 0, 2, 3};
+    struct container_program {
+        gl_api::uint_t id = 0;
+        gl_api::int_t pixel_to_ndc = -1;
+        gl_api::int_t tex_inv_size = -1;
+    };
+    container_program container_programs_[vertex_color_count * tex_alpha_count];
+    gl_api::uint_t instance_vao_ = 0;
+    gl_api::uint_t instance_vbo_ = 0;
+    gl_api::uint_t instance_ibo_ = 0;
 
  // -------------------------------------------------------------------------
  // 批缓冲 —— 【形态乙】
@@ -1795,13 +1814,17 @@ private:
  /// 每个绘制项分配独立创建序，因此相同前置排序键的项目仍按收集顺序排列。
     void sort_and_emit_draws_(std::optional<bool>* blend_for_present = nullptr);
 
+    struct submitted_batch_state;
+
  /// **flush**：把批缓冲里攒的图元一次性提交（设状态 → 上传 VBO/IBO → draw）。
  ///
  /// 【它就是"提交尾"】draw_vertices / draw_image / draw_glyphs 的终点，
  /// 也是 flush 三触发（装不下 / 状态变化 / 帧末）的共同落点。
  /// 【前置条件】缓冲内容全部校验合格（入批前已保证 ⇒ 无失败路径）。
  /// 【空缓冲】直接返回（不计 flush 次数 —— 没有发生提交）。
-    void flush_batch_();
+    void flush_batch_(submitted_batch_state* submitted,
+                      const container_instance* instances = nullptr);
+    void append_container_quad_(std::uint32_t index);
 
  // -------------------------------------------------------------------------
  // 批重的持有方式 —— 【2026 定案：形态乙（成员批缓冲）】
@@ -1919,7 +1942,7 @@ private:
  // -------------------------------------------------------------------------
     struct draw_item {
         std::uint8_t stage = 0;         ///< 渲染阶段（0=scene 1=ext；值域 = wag::render_stage）
-        std::uint8_t source = 0;        ///< 来源（0=池/容器 1=脚本；当前全是脚本）
+        std::uint8_t source = 0;        ///< 来源（0=池/容器 1=脚本）
         std::uint8_t topology = 0;      ///< 0=扇形（draw_vertices）1=三角形列表（draw_mesh）
         std::int64_t layer = 0;         ///< 绘制顺序层
         double z = 0.0;                 ///< 层内顺序键（精确相等才可合并/同键）
@@ -1929,7 +1952,7 @@ private:
         gl_api::uint_t tex = 0;
  /// 纹理尺寸的倒数（`1/w`, `1/h`）—— 发射时作为 `u_tex_inv_size` 上传。
         gl_api::float_t inv_size[2] = {1.0f, 1.0f};
-        std::uint32_t vertex_begin = 0; ///< 帧顶点池中的起点
+        std::uint32_t vertex_begin = 0; ///< source=0 时为实例下标，source=1 时为顶点起点
         std::uint32_t vertex_count = 0; ///< 原始顶点数（fan 未展开）
         std::uint32_t index_count = 0;  ///< 发射时的索引数
         std::uint64_t sequence = 0;     ///< 创建序（全局单调；最终排序键）
@@ -1963,6 +1986,8 @@ private:
         fog_state fog;
     };
     std::vector<vertex> frame_vertices_;   ///< 帧顶点池（每帧清空，容量跨帧复用）
+    std::vector<container_instance> frame_instances_;
+    std::vector<container_instance> sorted_instances_; // 仅暂存当前重排批
     std::vector<draw_item> draw_items_;    ///< 帧绘制列表（每帧清空）
     std::uint64_t creation_counter_ = 0;   ///< 全局单调创建序（跨帧不复位）
     std::uint8_t collect_stage_ = 0;       ///< 当前收集阶段（set_collect_stage 写入）
