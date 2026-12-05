@@ -662,6 +662,7 @@ void renderer::begin_render_frame_(const space::transform& transform,
     frame_commits_ = 0;
     frame_lights_max_ = 0;
     frame_fill_px_ = 0;
+    frame_lights_.clear();
     band_mask_active_ = false;
 
  // 【display_scale_ 只作诊断】渲染几何一次都不读它（见文件头部第 91 行那段）。

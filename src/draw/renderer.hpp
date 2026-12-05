@@ -707,6 +707,10 @@ public:
     bool light_occluders_kill(std::uint64_t h);
     [[nodiscard]] bool light_occluders_alive(std::uint64_t h) const;
     [[nodiscard]] std::size_t light_count() const noexcept { return lights_.size(); }
+    /// 本帧已提交的逐灯快照（由 light_add 累积，begin_frame 清空）。
+    [[nodiscard]] const std::vector<light::light>& frame_lights() const noexcept {
+        return frame_lights_;
+    }
     [[nodiscard]] std::size_t occluder_count() const noexcept;
 
  /// 本运行周期的诊断快照；读取只消费首次预算告警。
@@ -1449,6 +1453,9 @@ private:
 
  /// 本帧的光（一次性；帧末渲染后清空）
     std::vector<light::light> lights_;
+
+/// 本帧提交过的逐灯快照；不与 lights_ 一起被 commit 消费。
+    std::vector<light::light> frame_lights_;
 
  /// 遮挡者池（按名字；句柄 = gen26|pool12|index15）
     std::map<std::string, light::occluder_pool> occluder_pools_;
