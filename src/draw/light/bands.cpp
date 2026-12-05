@@ -22,6 +22,7 @@
 #include <SDL3/SDL_opengl.h>
 #endif
 
+#include <chrono>
 #include <string>
 #include <utility>
 #include <vector>
@@ -76,6 +77,11 @@ bool renderer::light_commit(const std::string& id, std::string& err, bool draws_
         err = "band「" + id + "」本帧已经 commit 过";
         return false;
     }
+    const auto cpu_start = std::chrono::steady_clock::now();
+    const auto finish_cpu = [this, &cpu_start] {
+        frame_light_cpu_ms_ += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - cpu_start).count();
+    };
     std::vector<light::light> selected;
     std::vector<light::light> rest;
     selected.reserve(lights_.size());
@@ -104,6 +110,7 @@ bool renderer::light_commit(const std::string& id, std::string& err, bool draws_
         render_trace::count(render_trace::counter::empty_commits);
 #endif
         band_mask_active_ = false;
+        finish_cpu();
         return true;
     }
 #if defined(WAG_DEVTOOLS_TRACE)
@@ -134,6 +141,7 @@ bool renderer::light_commit(const std::string& id, std::string& err, bool draws_
     render_light_pass_(); // 内部会清空 lights_
     band_mask_active_ = false;
     lights_ = std::move(rest);
+    finish_cpu();
     return true;
 }
 
@@ -166,6 +174,9 @@ renderer::light_stats_snapshot renderer::current_light_stats_() const noexcept {
     s.over_lights = cycle_light_warnings_.lights != 0;
     s.over_fill = cycle_light_warnings_.fill_ratio != 0.0;
     s.over_commits = cycle_light_warnings_.commits != 0;
+    s.cpu_ms = frame_light_cpu_ms_;
+    s.mask_ms = frame_light_mask_ms_;
+    s.composite_ms = frame_light_composite_ms_;
     return s;
 }
 
@@ -177,6 +188,7 @@ std::pair<renderer::light_stats_snapshot, renderer::light_budget_readings>
 renderer::take_light_stats_and_warnings_() noexcept {
     last_light_stats_ = current_light_stats_();
     return {last_light_stats_, std::exchange(cycle_light_warnings_, {})};
+}
 }
 
 // =============================================================================

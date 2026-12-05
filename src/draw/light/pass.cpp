@@ -13,6 +13,8 @@
 
 #include "draw/renderer.hpp"
 
+#include <chrono>
+
 #include "draw/gl_api.hpp"
 #include "draw/light/shader_util.hpp"
 #include "error/error.hpp"
@@ -156,7 +158,10 @@ void renderer::render_light_pass_() {
     if (lights_.empty()) {
         return;
     }
+    const auto mask_start = std::chrono::steady_clock::now();
     render_occluder_mask_();
+    frame_light_mask_ms_ += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - mask_start).count();
 
     const int lw = light::map_width;
     const int lh = light::map_height;
@@ -363,6 +368,7 @@ void main() {
         g_light.comp_ready = true;
     }
 
+    const auto composite_start = std::chrono::steady_clock::now();
     glViewport(static_cast<int>(frame_box_[0]), static_cast<int>(frame_box_[1]),
                static_cast<int>(frame_box_[2]), static_cast<int>(frame_box_[3]));
     glDisable(GL_SCISSOR_TEST);
@@ -388,6 +394,8 @@ void main() {
     gl_api::bind_vertex_array(0);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_SCISSOR_TEST);
+    frame_light_composite_ms_ += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - composite_start).count();
     lights_.clear();
 }
 
