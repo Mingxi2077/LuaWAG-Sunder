@@ -1,6 +1,6 @@
 # LuaWAG-Sunder
 
-LuaWAG-Sunder 是 [LingChingicecraft/LuaWAG](https://github.com/LingChingicecraft/LuaWAG) 的独立衍生项目。本源码树对齐上游正式版 [v0.2.0](https://github.com/LingChingicecraft/LuaWAG/releases/tag/v0.2.0)（`84893b6`），包含 Sunder 的地基修正、契约与回归测试，不是上游的二进制发行包。
+LuaWAG-Sunder 是 [LingChingicecraft/LuaWAG](https://github.com/LingChingicecraft/LuaWAG) 的独立衍生项目。本源码树对齐上游正式版 [v0.2.1](https://github.com/LingChingicecraft/LuaWAG/releases/tag/v0.2.1)（`37bacdc`），包含 Sunder 的地基修正、契约与回归测试，不是上游的二进制发行包。
 
 ## 设计边界与当前阶段
 
@@ -28,7 +28,7 @@ cmake --preset release -DWAG_NO_EXTERNAL_DEPS=OFF -DWAG_DEVTOOLS_PROBE=ON -DCMAK
 ```sh
 cmake -S . -B build/linux-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DWAG_NO_EXTERNAL_DEPS=OFF
 cmake --build build/linux-release --target LuaWAG wag_deploy_runtime package_root_probe
-python3 tests/run_package_root.py --package build/linux-release/bin/LuaWAG-Luminosa-ver0.2.0 --expect-driver x11 --out build/root-x11
+python3 tests/run_package_root.py --package build/linux-release/bin/LuaWAG-Luminosa-ver0.2.1 --expect-driver x11 --out build/root-x11
 ```
 
 WSL2 的设备和驱动以验例输出的 `renderer` 为准。本机通过 `GALLIUM_DRIVER=d3d12` 为测试进程选择 WSLg 的 GPU 驱动。另建 `-DWAG_DEVTOOLS_TRACE=ON` 的 Release 包并给验例加 `--trace`，可检查 30 帧的 SDL 交换返回值。SeedGame 的长回放使用 Fontconfig 和单字体文件，在 Ubuntu 实测使用 `fonts-droid-fallback`。

@@ -189,7 +189,6 @@ renderer::take_light_stats_and_warnings_() noexcept {
     last_light_stats_ = current_light_stats_();
     return {last_light_stats_, std::exchange(cycle_light_warnings_, {})};
 }
-}
 
 // =============================================================================
 //  本带对象掩码（self_only；2026-11-18 灾后恢复，第 7 步）

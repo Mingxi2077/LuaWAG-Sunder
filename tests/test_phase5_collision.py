@@ -236,7 +236,7 @@ class CollisionWorkloadTests(unittest.TestCase):
     def test_mode_is_bound_to_owning_release_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
-            package = build / "bin/LuaWAG-Luminosa-ver0.2.0"
+            package = build / "bin/LuaWAG-Luminosa-ver0.2.1"
             package.mkdir(parents=True)
             exe = package / "LuaWAG.exe"
             cache = build / "CMakeCache.txt"
@@ -244,7 +244,7 @@ class CollisionWorkloadTests(unittest.TestCase):
                 binary = b"exe:" + (b"WAG_TRACE_CSV" if trace else b"plain")
                 config = (f"CMAKE_CACHEFILE_DIR:INTERNAL={build.as_posix()}\n"
                           f"CMAKE_HOME_DIRECTORY:INTERNAL={ROOT.as_posix()}\n"
-                          "CMAKE_PROJECT_NAME:STATIC=LuaWAG\nCMAKE_PROJECT_VERSION:STATIC=0.2.0\n"
+                          "CMAKE_PROJECT_NAME:STATIC=LuaWAG\nCMAKE_PROJECT_VERSION:STATIC=0.2.1\n"
                           f"WAG_DEVTOOLS_TRACE:BOOL={'ON' if trace else 'OFF'}\n"
                           "WAG_DEVTOOLS_PROBE:BOOL=OFF\nCMAKE_BUILD_TYPE:STRING=Release\n")
                 cache.write_text(config, encoding="utf-8")

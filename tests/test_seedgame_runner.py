@@ -152,12 +152,12 @@ class SeedGameRunnerTests(unittest.TestCase):
             compare_build_options(baseline, candidate)
 
     def test_probe_package(self):
-        package = self.folder / "bin/LuaWAG-Luminosa-ver0.2.0"
+        package = self.folder / "bin/LuaWAG-Luminosa-ver0.2.1"
         package.mkdir(parents=True)
         (package / "LuaWAG.exe").write_bytes(b"fixture")
         cache = self.folder / "CMakeCache.txt"
         settings = (f"CMAKE_CACHEFILE_DIR:INTERNAL={self.folder.as_posix()}\n"
-                    "CMAKE_PROJECT_NAME:STATIC=LuaWAG\nCMAKE_PROJECT_VERSION:STATIC=0.2.0\n"
+                    "CMAKE_PROJECT_NAME:STATIC=LuaWAG\nCMAKE_PROJECT_VERSION:STATIC=0.2.1\n"
                     "CMAKE_BUILD_TYPE:STRING=Release\nWAG_DEVTOOLS_TRACE:BOOL=OFF\n")
         cache.write_text(settings + "WAG_DEVTOOLS_PROBE:BOOL=OFF\n", encoding="utf-8")
         self.assertEqual(release_build(package), self.folder)

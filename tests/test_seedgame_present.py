@@ -125,13 +125,13 @@ class PresentTests(unittest.TestCase):
                 self.read()
 
     def make_runs(self):
-        package = self.root / "build/bin/LuaWAG-Luminosa-ver0.2.0"
+        package = self.root / "build/bin/LuaWAG-Luminosa-ver0.2.1"
         package.mkdir(parents=True)
         (package / "LuaWAG.exe").write_bytes(b"unit test fixture")
         build = package.parents[1]
         (build / "CMakeCache.txt").write_text(
             f"CMAKE_CACHEFILE_DIR:INTERNAL={build.as_posix()}\nCMAKE_PROJECT_NAME:STATIC=LuaWAG\n"
-            "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_PROJECT_VERSION:STATIC=0.2.0\n"
+            "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_PROJECT_VERSION:STATIC=0.2.1\n"
             "WAG_DEVTOOLS_TRACE:BOOL=OFF\nWAG_DEVTOOLS_PROBE:BOOL=OFF\n", encoding="utf-8")
         self.meta.update(package=str(package), api_version="3.3.0", middleware_file_version="2.5.1.1")
         self.metadata()
