@@ -8,6 +8,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot 'test-audio-wav.ps1')
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $fixture = Join-Path $root 'tests/seedgame_replay.lua'
+$frameLineFixture = Join-Path $root 'tests/seedgame_frame_lines.lua'
 $package = (Resolve-Path -LiteralPath $PackageDir).ProviderPath
 if (-not $LuaJit) {
     $cli = Get-Command luajit.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -42,6 +43,12 @@ try {
     $null = New-Item -ItemType Directory -Path $scratch, (Join-Path $runDir 'debug'), (Join-Path $project 'audio')
     Push-Location -LiteralPath $root
     try {
+        $frameLineOutput = @(& $LuaJit $frameLineFixture)
+        if ($LASTEXITCODE -ne 0 -or
+            @($frameLineOutput -ceq 'PASS SeedGame frame-line ownership and deferred transitions').Count -ne 1) {
+            throw "SeedGame frame-line contract failed (exit=$LASTEXITCODE):`n$($frameLineOutput -join "`n")"
+        }
+        Write-Host 'PASS SeedGame frame-line ownership and deferred transitions'
         Invoke-ReplayCheck @('--format', $scratch) 'PASS SeedGame replay format: 2 rows, 4 grains'
         Invoke-ReplayCheck @('--pause-quad') 'PASS SeedGame pause and replay_pause background: 901x507 frame, 400x300 viewport'
     } finally { Pop-Location }

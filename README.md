@@ -6,7 +6,7 @@ LuaWAG-Sunder 是 [LingChingicecraft/LuaWAG](https://github.com/LingChingicecraf
 
 - 保留 C++ 固定容器与帧管线；使用者自行定义领域和项目数据，不预设游戏、对象属性或应用模型。
 - 图形路径保持原生 OpenGL，不建立其他图形 API 的翻译层，不引入 HRI。帧线与表现层的分工见上游 [WARNING.md](WARNING.md)。在 Sunder 中，暂停周期仍执行 Ext，主逻辑由 Main 切换到 Pause。
-- 阶段 1 的公开保证只有一份：[行为契约终稿](doc/20-架构与路线图/契约审查与答辩台账.md#stage1-final)。Sunder 的技术调整不得改约；只有明确采纳上游正式版本的语义变化才能调整相应条款。各阶段交付与当前入口见[地基设计主线](doc/20-架构与路线图/地基设计主线.md#七后续工作顺序)。
+- 阶段 1 沿用上游 LuaWAG v0.2.1 的公开行为与接口。内部契约审查、路线规划和阶段记录只保留在开发工作区，不作为发行仓库内容。
 
 ## 构建并复现契约
 

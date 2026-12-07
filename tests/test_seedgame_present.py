@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 BENCH = Path(__file__).resolve().parents[1] / "bench"
 sys.path.insert(0, str(BENCH))
-from run_seedgame_render import COLUMNS, PHASES
+from run_seedgame_render import COLUMNS, PHASES, TOTAL
 from seedgame_present import analyze
 import run_seedgame_present as collector
 
@@ -19,7 +19,7 @@ FIELDS = ("PROCESS_ID SWAP_CHAIN_ADDRESS PRESENT_START_QPC BETWEEN_DISPLAY_CHANG
           "DISPLAYED_TIME DROPPED_FRAMES PRESENT_MODE PRESENT_RUNTIME APPLICATION").split()
 
 
-def events(pid, count=939):
+def events(pid, count=TOTAL - 2):
     # A non-machine-default frequency and a start above 2**53 exercise tick arithmetic.
     return [dict(zip(FIELDS, (pid, 0, 2**54 + 50_000*i, 20 if i else "nan", 4,
                               20, 0, 5, 0, "LuaWAG.exe"))) for i in range(count)]
@@ -56,13 +56,13 @@ class PresentTests(unittest.TestCase):
         self.rows[3]["BETWEEN_DISPLAY_CHANGE"] = 17
         self.rows[-1]["DISPLAYED_TIME"] = 4321
         r = self.read()
-        self.assertEqual((r["presents"], r["displayed"], r["dropped"]), (939, 938, 1))
-        self.assertEqual(r["drop_fraction"], 1/939)
-        self.assertEqual(r["display_interval_ms"], dict(n=937, p50=20, p95=20, p99=20, max=43))
-        self.assertEqual(r["display_latency_ms"], dict(n=938, p50=4, p95=4, p99=4, max=7))
+        self.assertEqual((r["presents"], r["displayed"], r["dropped"]), (TOTAL - 2, TOTAL - 3, 1))
+        self.assertEqual(r["drop_fraction"], 1/(TOTAL - 2))
+        self.assertEqual(r["display_interval_ms"], dict(n=TOTAL - 4, p50=20, p95=20, p99=20, max=43))
+        self.assertEqual(r["display_latency_ms"], dict(n=TOTAL - 3, p50=4, p95=4, p99=4, max=7))
         self.assertEqual(r["unpaired_edges_ms"], dict(first_between_display_change=1234, last_displayed_time=4321))
         self.assertEqual(r["chain_scope"], "pid_only")
-        self.assertEqual(r["displayed_modes"], {"Composed: Copy with GPU GDI": 938})
+        self.assertEqual(r["displayed_modes"], {"Composed: Copy with GPU GDI": TOTAL - 3})
         self.assertAlmostEqual(r["pair_check"]["max_qpc_error_ms"], 0)
         json.dumps(r, allow_nan=False)
 
@@ -73,7 +73,7 @@ class PresentTests(unittest.TestCase):
         r = self.read()
         self.assertEqual(r["chain_scope"], "swap_chain")
         self.assertEqual(list(r["unpaired_edges_ms"].values()), [None, None])
-        self.assertEqual(r["coverage"]["event_span_ms"], 18760)
+        self.assertEqual(r["coverage"]["event_span_ms"], 20 * (TOTAL - 3))
 
     def test_wrong_owner_mixed_chain_and_duplicate_or_reversed_ticks(self):
         for field, value in (("PROCESS_ID", 710), ("APPLICATION", "dwm.exe"), ("APPLICATION", "NotLuaWAG.exe"),
@@ -110,9 +110,9 @@ class PresentTests(unittest.TestCase):
                 self.read()
 
     def test_short_and_overlong_capture(self):
-        for n in (18, 938, 944):
+        for n in (18, TOTAL - 3, TOTAL + 3):
             self.rows = events(71, n)
-            with self.assertRaisesRegex(ValueError, "941"):
+            with self.assertRaisesRegex(ValueError, str(TOTAL)):
                 self.read()
 
     def test_no_display_single_endpoint_and_isolated_interval(self):
@@ -153,8 +153,8 @@ class PresentTests(unittest.TestCase):
                 writer = csv.writer(phase)
                 writer.writerow(COLUMNS)
                 cycle = frame = 0
-                for count, action, mode in PHASES:
-                    paused = mode in ("pause", "replay_pause")
+                for count, action, mode, *state_override in PHASES:
+                    paused = (state_override[0] == "paused") if state_override else mode in ("pause", "replay_pause")
                     for _ in range(count):
                         cycle += 1
                         frame += int(not paused)
@@ -173,7 +173,7 @@ class PresentTests(unittest.TestCase):
         summary = json.loads((self.root / "summary.json").read_text())
         self.assertEqual([r["pid"] for r in summary["runs"]], [71, 92, 113])
         for r in summary["runs"]:
-            self.assertEqual(r["validated_cycles"], 941)
+            self.assertEqual(r["validated_cycles"], TOTAL)
             self.assertEqual(r["coverage"]["event_minus_diagnostic_ms"], -40)
 
     def test_bad_run_or_build_evidence_never_publishes_a_partial_summary(self):
@@ -234,7 +234,7 @@ class PresentTests(unittest.TestCase):
 
     def test_manifest_matches_rounds_counts_and_drain(self):
         run = self.formal_manifest()
-        for field, bad in (("pid", 777), ("events", 938), ("events", 939.0),
+        for field, bad in (("pid", 777), ("events", TOTAL - 3), ("events", float(TOTAL - 2)),
                            ("prelaunch_qpc", run["tracking_ready_qpc"] + 1),
                            ("tracking_ready_qpc", run["exit_observed_qpc"] + 1),
                            ("last_read_qpc", run["exit_observed_qpc"] - 1),
@@ -306,7 +306,7 @@ class PresentTests(unittest.TestCase):
             order.append("launch")
             observe(Mock(pid=100 + len(order)))
         def observed(dll, session, query, game, folder, clock):
-            return dict(pid=game.pid, events=939)
+            return dict(pid=game.pid, events=TOTAL - 2)
         output = self.root / "captured"
         args = ["capture", "--middleware", "test.dll", "--pipe", "test", "--package",
                 str(self.root / "package"), "--out", str(output)]

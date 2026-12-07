@@ -15,7 +15,7 @@ from run_seedgame_render import ROOT, TOTAL, release_build, validate
 APP = "LuaWAG.exe"
 CAPTURE_VERSION = 2
 DRAIN_SECONDS = 2
-# The fixture has 941 cycles. The service captures observed 939 frame events per run.
+# The fixture has 942 cycles. The service captures two fewer frame events at the boundaries.
 EDGE_BUDGET = 2
 TIMINGS = ("BETWEEN_DISPLAY_CHANGE", "UNTIL_DISPLAYED", "DISPLAYED_TIME")
 FIELDS = ("PROCESS_ID", "SWAP_CHAIN_ADDRESS", "PRESENT_START_QPC", *TIMINGS,

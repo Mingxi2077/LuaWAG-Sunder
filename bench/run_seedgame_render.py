@@ -25,12 +25,13 @@ PHASES = (
     (60, "menu", "menu"), (1, "start", "menu"), (180, "play", "play"),
     (1, "open_pause", "play"), (75, "pause", "pause"), (1, "resume_pause", "pause"),
     (180, "play", "play"), (1, "open_save", "play"), (1, "release_save", "pause"),
-    (1, "save", "pause"), (1, "load", "menu"), (180, "replay", "replay"),
+    (1, "save_request", "pause"), (1, "deferred_menu", "pause", "normal"),
+    (1, "load", "menu"), (180, "replay", "replay"),
     (1, "open_replay_pause", "replay"), (75, "replay_pause", "replay_pause"),
     (1, "resume_replay_pause", "replay_pause"), (180, "replay", "replay"),
     (1, "eof", "replay"), (1, "exit", "menu"),
 )
-TOTAL = sum(count for count, _, _ in PHASES)
+TOTAL = sum(phase[0] for phase in PHASES)
 WORKLOAD_FIELDS = ("frame", "target_fps", "containers", "draw_calls", "light_lights",
                    "light_occluders", "light_commits", "light_fill_ratio")
 
@@ -206,13 +207,19 @@ def validate(output):
     session = json.loads((output / "debug/session.json").read_text(encoding="utf-8-sig")).get("started_at")
     if type(session) is not int or session <= 0:
         raise ValueError(f"invalid diagnostic started_at: {session!r}")
-    expected = ((action, mode) for count, action, mode in PHASES for _ in range(count))
+    expected = (
+        (action, mode, state_override)
+        for count, action, mode, *state_override in PHASES
+        for _ in range(count)
+    )
     logical, target = 0, 60
     play, replay = [], []
     previous = None
     last_time = session
-    for cycle, ((action, mode), row, diag) in enumerate(zip(expected, rows, perf), 1):
-        state = "paused" if mode in ("pause", "replay_pause") else "normal"
+    for cycle, ((action, mode, state_override), row, diag) in enumerate(zip(expected, rows, perf), 1):
+        state = state_override[0] if state_override else (
+            "paused" if mode in ("pause", "replay_pause") else "normal"
+        )
         logical += int(state == "normal")
         label = f"cycle {cycle} ({action})"
         timestamp = diag.get("t")

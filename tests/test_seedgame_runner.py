@@ -59,8 +59,8 @@ class SeedGameRunnerTests(unittest.TestCase):
                 (self.folder / "perf_log.jsonl").open("w") as perf:
             writer = csv.writer(phase)
             writer.writerow(COLUMNS)
-            for count, action, mode in PHASES:
-                paused = mode in ("pause", "replay_pause")
+            for count, action, mode, *state_override in PHASES:
+                paused = (state_override[0] == "paused") if state_override else mode in ("pause", "replay_pause")
                 for index in range(count):
                     cycle += 1
                     frame += int(not paused)

@@ -19,6 +19,17 @@ local game = require(PREFIX .. ".game")
 local menu = require(PREFIX .. ".menu")
 local replay = require(PREFIX .. ".replay")
 local M = S.M
+local pending_main_actions = {}
+
+local function queue_main_action(kind, advance)
+    pending_main_actions[#pending_main_actions + 1] = {
+        kind = kind,
+        advance = advance == true,
+    }
+    if wag.engine.get_state() == "paused" then
+        wag.engine.resume()
+    end
+end
 
 -- 从游玩进入普通暂停：切结点、拍快照、挂起引擎。
 local function open_pause()
@@ -46,8 +57,7 @@ local function resume_game()
 end
 
 -- 清空当前游戏/回放并回到主菜单。
-local function return_menu()
-    local was_paused = wag.engine.get_state() == "paused"
+local function apply_return_menu()
     M.mode = "menu"
     M.menu_index = 1
     M.pause_pending = false
@@ -55,10 +65,11 @@ local function return_menu()
     M.pause_image = nil
     menu["goto"]("seedgame:menu")
     game.clear()
-    if was_paused then
-        wag.engine.resume()
-    end
     wag.log.info("seedgame", "return menu")
+end
+
+local function return_menu()
+    queue_main_action("menu")
 end
 
 -- 保存当前录像后回到主菜单。
@@ -102,7 +113,7 @@ local function start_replay()
     game.start(false)
     if not replay.begin_playback() then
         wag.log.warn("seedgame", "empty replay")
-        return_menu()
+        apply_return_menu()
         return
     end
     M.mode = "replay"
@@ -114,7 +125,7 @@ end
 -- 回放播放到末尾后的收尾。
 local function finish_replay()
     wag.log.info("seedgame", "replay finished")
-    return_menu()
+    apply_return_menu()
 end
 
 -- 读取本帧玩家输入，供游戏更新和录像使用。
@@ -132,10 +143,7 @@ local function jump_to_node(id)
         return_menu()
     elseif id == "seedgame:play" then
         if M.mode == "menu" then
-            game.start()
-            M.mode = "play"
-            M.fps = 60.0
-            menu["goto"]("seedgame:play")
+            queue_main_action("play", true)
         elseif M.mode == "pause" then
             resume_game()
         elseif M.mode == "replay" then
@@ -147,7 +155,7 @@ local function jump_to_node(id)
         if M.mode == "replay_pause" then
             resume_replay()
         else
-            start_replay()
+            queue_main_action("replay", true)
         end
     elseif id == "seedgame:replay_pause" then
         open_replay_pause()
@@ -222,17 +230,48 @@ function GameInit()
     wag.log.info("seedgame", "地图/玩家/BOSS/弹幕/菜单原型已装载")
 end
 
-local function update_main_menu()
+local function update_main_menu(paused)
     local action = menu.update_main()
     if action == "start" then
-        game.start()
-        M.mode = "play"
-        M.fps = 60.0
+        if paused then
+            queue_main_action("play")
+        else
+            game.start()
+            M.mode = "play"
+            M.fps = 60.0
+        end
     elseif action == "replay" then
-        start_replay()
+        if paused then
+            queue_main_action("replay")
+        else
+            start_replay()
+        end
     elseif action == "quit" then
         wag.engine.exit()
     end
+end
+
+local function apply_pending_main_actions()
+    local pending = pending_main_actions
+    pending_main_actions = {}
+    local advance = false
+    for i = 1, #pending do
+        local action = pending[i]
+        if action.kind == "menu" then
+            apply_return_menu()
+            advance = false
+        elseif action.kind == "play" then
+            game.start()
+            M.mode = "play"
+            M.fps = 60.0
+            menu["goto"]("seedgame:play")
+            advance = action.advance
+        elseif action.kind == "replay" then
+            start_replay()
+            advance = action.advance and M.mode == "replay"
+        end
+    end
+    return #pending > 0, advance
 end
 
 -- 控制台和暂停快捷键在世界更新之前处理。
@@ -243,6 +282,10 @@ function ExtFrameFunc()
 
     drain_control()
     publish_node()
+
+    if #pending_main_actions > 0 then
+        return
+    end
 
     -- 最小化/失焦回来时，引擎的 focus 暂停可能已经自动恢复。
     -- 这里把脚本态重新按回暂停，等待玩家在菜单里显式“继续”。
@@ -264,6 +307,8 @@ end
 
 function MainFrameFunc(info)
     if not M.ready then return end
+    local had_pending, advance = apply_pending_main_actions()
+    if had_pending and not advance then return end
     if M.mode == "menu" then
         -- 菜单确认占用本轮；控制台已在 Ext 切到 play/replay，可以在本轮走第一步。
         update_main_menu()
@@ -298,8 +343,11 @@ end
 
 -- 引擎暂停帧回调：处理暂停菜单输入。
 function PauseFrameFunc(info)
+    if #pending_main_actions > 0 then
+        return
+    end
     if M.mode == "menu" and M.ready then
-        update_main_menu()
+        update_main_menu(true)
         return
     end
     if M.mode ~= "pause" and M.mode ~= "replay_pause" then
@@ -307,6 +355,9 @@ function PauseFrameFunc(info)
     end
     drain_control()
     publish_node()
+    if #pending_main_actions > 0 then
+        return
+    end
     if M.pause_ignore then
         if not input.down("seed_pause") then
             M.pause_ignore = false

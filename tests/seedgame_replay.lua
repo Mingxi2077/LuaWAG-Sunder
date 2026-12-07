@@ -228,13 +228,18 @@ local function run()
     local last = #recorded
     pause_at("pause", 1, recorded[last])
     local saved = tick(down_confirm)
-    expect_state("save from pause menu", saved.settled, "menu", "normal", 1)
-    assert(M.last_replay_saved and not replay.recording, "pause menu did not save and stop recording")
+    expect_state("save request from pause menu", saved.settled, "pause", "normal", 1)
+    same_world("save request while paused", saved.settled, recorded[last])
+    assert(M.last_replay_saved and replay.recording,
+        "pause menu must defer world teardown until Main")
     local f = assert(io.open(wag.install_root .. "/seedgame.rep", "rb"))
     local contents = assert(f:read("*a"))
     assert(f:close())
     assert(contents == "seedgame-rep 2\n5\n5\n0 1 0\n0 1 1\n1 0 0\n0 0 1\n0 0 0\n",
         "saved replay bytes differ from the five input rows")
+    local returned = tick()
+    expect_state("return to menu in Main", returned.settled, "menu", "normal", 1)
+    assert(not replay.recording, "Main did not stop recording during deferred teardown")
     local in_memory_recording = replay.frames
     receipt("recorded and saved five steps")
 
@@ -256,7 +261,12 @@ local function run()
 
     local waiting = queue_replay_jump()
     expect_state("before control start", waiting.settled, "menu", "normal", 1)
-    for number = 1, 3 do
+    local control_start = tick(live)
+    expect_state("control start before Main", control_start.ext, "menu", "normal", 1)
+    expect_state("control start in Main", control_start.main, "replay", "normal", 2)
+    expect_state("control start settled", control_start.settled, "replay", "normal", 2)
+    same_world("control start first step", control_start.settled, recorded[1])
+    for number = 2, 3 do
         check_playback_step(tick(live), number, recorded)
     end
     receipt("control start advanced step one in its command round")
